@@ -1,4 +1,4 @@
-id = "handson_delight"
+﻿id = "handson_delight"
 name = "Hands-On Delight"
 version = "0.1.0"
 description = "Hands-on in-world cooking stations for Farmer's Delight on Horizon (MIT)"
@@ -7,7 +7,6 @@ license = "MIT"
 api = "0.2"
 side = "both"
 capabilities = ["registries"]
-namespaces = ["handson_delight"]
 
 [dependencies]
 physblock = "^0.1"
