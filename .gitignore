@@ -1,3 +1,6 @@
 /target/
 *.hmod
 *.jar
+
+.horizon/
+
