@@ -10,8 +10,26 @@ use mod_api::{
     InteractionResult, ItemStack, LevelRef, LivingRef, ParticleKey, ParticleOptions, PlayerRef,
     Registrar, RegistrationContext, RightClickBlockEvent, ServerHost, SoundSource, Tag, Text,
 };
-use physblock::api as pb;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn rand_f64() -> f64 {
+    static SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut x = SEED.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    SEED.store(x, Ordering::Relaxed);
+    (x >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+fn block_id(state: &str) -> &str {
+    state.split('[').next().unwrap_or(state)
+}
+
+fn play_sound(host: &mut dyn ServerHost, level: LevelRef, sound: &str, at: [f64; 3], source: SoundSource, volume: f32, pitch: f32) {
+    let _ = level.play_sound(host, sound, at, source, volume, pitch);
+}
 
 const POT_ID: &str = "farmersdelight:cooking_pot";
 const BOARD_ID: &str = "farmersdelight:cutting_board";
@@ -72,7 +90,7 @@ fn read_int(c: &Compound, key: &str) -> i32 {
 
 fn is_knife(host: &dyn Host, stack: &ItemStack) -> bool {
     let id = stack.item().id(host).to_string();
-    id.ends_with("_knife") || pb::filters::in_tag(host, stack, "c:tools/knife")
+    id.ends_with("_knife")
 }
 
 fn is_tool(host: &dyn Host, stack: &ItemStack) -> bool {
@@ -132,7 +150,7 @@ fn handle_pot(
             }
             let _ = be.merge_data(host, next);
             host.block_entity_sync(click.pos);
-            pb::play_sound(host, level, "farmersdelight:block.cooking_pot.boil_soup", at, SoundSource::Blocks, 0.8, 1.15);
+            play_sound(host, level, "farmersdelight:block.cooking_pot.boil_soup", at, SoundSource::Blocks, 0.8, 1.15);
             if let Some(p) = PARTICLES.get() {
                 spawn_particles(host, level, click.pos, p.happy, 5);
             }
@@ -157,7 +175,7 @@ fn handle_pot(
             if placed {
                 consume_one(host, player, click, &stack);
                 host.block_entity_sync(click.pos);
-                pb::play_sound(host, level, "minecraft:entity.item.pickup", at, SoundSource::Blocks, 0.6, 1.2);
+                play_sound(host, level, "minecraft:entity.item.pickup", at, SoundSource::Blocks, 0.6, 1.2);
                 return Some(InteractionResult::Success);
             }
         }
@@ -185,7 +203,7 @@ fn handle_pot(
             if set_slot(host, be, slot, Some(new_stack)) {
                 consume_one(host, player, click, &stack);
                 host.block_entity_sync(click.pos);
-                pb::play_sound(host, level, "minecraft:entity.generic.splash", at, SoundSource::Blocks, 0.4, 1.3);
+                play_sound(host, level, "minecraft:entity.generic.splash", at, SoundSource::Blocks, 0.4, 1.3);
                 if let Some(p) = PARTICLES.get() {
                     spawn_particles(host, level, click.pos, p.bubble, 6);
                 }
@@ -204,7 +222,7 @@ fn handle_pot(
         patch.insert("CookTime".into(), Tag::Int(boosted));
         let _ = be.merge_data(host, patch);
         host.block_entity_sync(click.pos);
-        pb::play_sound(host, level, "farmersdelight:block.cooking_pot.boil_soup", at, SoundSource::Blocks, 0.7, 1.0 + (pb::rand() as f32) * 0.2);
+        play_sound(host, level, "farmersdelight:block.cooking_pot.boil_soup", at, SoundSource::Blocks, 0.7, 1.0 + (rand_f64() as f32) * 0.2);
         if let Some(p) = PARTICLES.get() {
             spawn_particles(host, level, click.pos, p.bubble, 8);
         }
@@ -221,7 +239,7 @@ fn handle_pot(
             if set_slot(host, be, slot, left) {
                 give_or_drop(host, level, player, click.pos, popped);
                 host.block_entity_sync(click.pos);
-                pb::play_sound(host, level, "minecraft:entity.item.pickup", at, SoundSource::Blocks, 0.5, 0.9);
+                play_sound(host, level, "minecraft:entity.item.pickup", at, SoundSource::Blocks, 0.5, 0.9);
                 return Some(InteractionResult::Success);
             }
         }
@@ -276,7 +294,7 @@ fn handle_board(
             patch.insert(BOARD_PARTS.into(), Tag::List(list));
             let _ = be.merge_data(host, patch);
             host.block_entity_sync(click.pos);
-            pb::play_sound(host, level, "farmersdelight:block.cutting_board.remove_item", at, SoundSource::Blocks, 0.8, 1.0);
+            play_sound(host, level, "farmersdelight:block.cutting_board.remove_item", at, SoundSource::Blocks, 0.8, 1.0);
             return Some(InteractionResult::Success);
         }
         return None;
@@ -308,7 +326,7 @@ fn handle_board(
             );
             let _ = be.merge_data(host, patch);
             host.block_entity_sync(click.pos);
-            pb::play_sound(host, level, "farmersdelight:block.cutting_board.place_item", at, SoundSource::Blocks, 0.8, 1.1);
+            play_sound(host, level, "farmersdelight:block.cutting_board.place_item", at, SoundSource::Blocks, 0.8, 1.1);
             let _ = player.action_bar(host, Text::literal(format!("Board dish: {} ingredients stacked", trial.len())));
             Some(InteractionResult::Success)
         }
@@ -327,7 +345,7 @@ fn handle_board(
             if let Some(out) = stack_from_id(&*host, recipe.result, recipe.count) {
                 give_or_drop(host, level, player, click.pos, out);
             }
-            pb::play_sound(host, level, "farmersdelight:block.cutting_board.knife_cut", at, SoundSource::Blocks, 0.9, 1.15);
+            play_sound(host, level, "farmersdelight:block.cutting_board.knife_cut", at, SoundSource::Blocks, 0.9, 1.15);
             if let Some(p) = PARTICLES.get() {
                 spawn_particles(host, level, click.pos, p.happy, 8);
             }
@@ -361,7 +379,7 @@ fn handle_skillet(
     let _ = be.merge_data(host, patch);
     host.block_entity_sync(click.pos);
     let at = [click.pos[0] as f64 + 0.5, click.pos[1] as f64 + 0.3, click.pos[2] as f64 + 0.5];
-    pb::play_sound(host, level, "farmersdelight:block.skillet.sizzle", at, SoundSource::Blocks, 0.8, 1.2);
+    play_sound(host, level, "farmersdelight:block.skillet.sizzle", at, SoundSource::Blocks, 0.8, 1.2);
     if let Some(p) = PARTICLES.get() {
         spawn_particles(host, level, click.pos, p.smoke, 6);
     }
@@ -404,7 +422,7 @@ fn handle_stove(
     let _ = be.merge_data(host, patch);
     host.block_entity_sync(click.pos);
     let at = [click.pos[0] as f64 + 0.5, click.pos[1] as f64 + 1.05, click.pos[2] as f64 + 0.5];
-    pb::play_sound(host, level, "farmersdelight:block.skillet.sizzle", at, SoundSource::Blocks, 0.7, 1.1);
+    play_sound(host, level, "farmersdelight:block.skillet.sizzle", at, SoundSource::Blocks, 0.7, 1.1);
     if let Some(p) = PARTICLES.get() {
         spawn_particles(host, level, click.pos, p.smoke, 6);
     }
@@ -442,7 +460,7 @@ impl Hooks for HandsOnDelight {
         let Some(state) = level.block_state(&*host, click.pos).and_then(|b| host.block_state_string(b)) else {
             return Flow::Continue;
         };
-        let id = pb::State::new(&state).id();
+        let id = block_id(&state);
         if !matches!(id, POT_ID | BOARD_ID | SKILLET_ID | STOVE_ID) {
             return Flow::Continue;
         }

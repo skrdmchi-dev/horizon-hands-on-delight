@@ -9,7 +9,6 @@ side = "both"
 capabilities = ["registries"]
 
 [dependencies]
-physblock = "^0.1"
 farmersdelight = "^0.1"
 
 [native]
