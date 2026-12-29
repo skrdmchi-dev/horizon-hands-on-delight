@@ -526,6 +526,8 @@ pub(crate) fn item_color(id: &str) -> u32 {
 }
 
 /// Blend an ingredient list into an appetizing average soup RGB color.
+/// Exact `PotBehavior`: starts clear biome water blue (`0x3F76E4`) with `RAW_TINT = 0.25`,
+/// smoothly transitioning into rich vibrant soup color as `cook_frac` advances `0.0 -> 1.0`!
 pub(crate) fn blend_broth_color(items: &[String], meal_id: &str, cook_frac: f32) -> u32 {
     if !meal_id.is_empty() {
         return item_color(meal_id);
@@ -544,15 +546,24 @@ pub(crate) fn blend_broth_color(items: &[String], meal_id: &str, cook_frac: f32)
     let fr = (r / n) as f32;
     let fg = (g / n) as f32;
     let fb = (b / n) as f32;
-    // Start warm broth-tinted in water, deepen to 100% rich stew as cook_frac -> 1.0 (avoid muddy purple on reds!)
-    let t = (0.55 + 0.45 * cook_frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    let wr = 0x8Eu32 as f32;
-    let wg = 0x7Eu32 as f32;
-    let wb = 0x68u32 as f32;
+    // Exact `PotBehavior.RAW_TINT`: water starts blue (`0x3F76E4`), subtly tinted by raw food at 0%,
+    // and smoothly deepens to 100% rich soup color as `cook_frac` goes 0 -> 1!
+    let t = (0.22 + 0.78 * cook_frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let wr = 0x3Fu32 as f32;
+    let wg = 0x76u32 as f32;
+    let wb = 0xE4u32 as f32;
     let out_r = (wr + (fr - wr) * t).round().clamp(0.0, 255.0) as u32;
     let out_g = (wg + (fg - wg) * t).round().clamp(0.0, 255.0) as u32;
     let out_b = (wb + (fb - wb) * t).round().clamp(0.0, 255.0) as u32;
     (out_r << 16) | (out_g << 8) | out_b
+}
+
+/// Exact Hands-On Delight Recipe Book cook time in seconds (matching `PotLogic.PACE=1.5` & `SkilletCooking.PACE=1.5`).
+pub(crate) fn pot_cook_secs(result_id: &str) -> u16 {
+    match result_id {
+        "farmersdelight:tomato_sauce" | "farmersdelight:cooked_rice" | "farmersdelight:hot_cocoa" => 3,
+        _ => 7,
+    }
 }
 
 pub(crate) fn pretty_name(id: &str) -> String {

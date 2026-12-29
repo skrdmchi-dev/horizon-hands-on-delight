@@ -11,6 +11,7 @@
 //!   180° flip + progressive searing, stays in pan when done until taken by hand.
 
 mod be_render;
+mod book3d;
 mod dishes;
 mod net;
 mod render3d;
@@ -23,7 +24,8 @@ use mod_api::{
     Flow, GuiLayerPreEvent, Hand, Hooks, Host, HostSide, HostTransaction, Identifier,
     InteractionResult, ItemStack, LevelRef, LevelTickPreEvent, ParticleKey, ParticleOptions,
     PayloadId, PlayerRef, Registrar, RegistrationContext, RenderHandEvent, RightClickBlockEvent,
-    ScreenClosingEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ScreenCharTypedPreEvent, ScreenClosingEvent, ScreenKeyPressedPreEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
     ScreenTransparentBackgroundEvent, ServerHost, SoundSource, StandaloneModelsEvent,
     SubmitCustomGeometryEvent, Tag, ToClient,
@@ -157,7 +159,25 @@ impl Default for StationRuntime {
 
 static RUNTIME: LazyLock<Mutex<HashMap<(String, [i32; 3]), StationRuntime>>> =
     LazyLock::new(Default::default);
-static SERVER_TICK: LazyLock<Mutex<u64>> = LazyLock::new(Default::default);
+/// Per-dimension server tick clock (1 increment = 1 real 50ms game tick per dimension,
+/// preventing multi-dimension `level_tick_pre` calls from advancing ticks 3x too fast!).
+static SERVER_TICKS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+
+fn dim_tick(dim: &str) -> u64 {
+    SERVER_TICKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(dim)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn advance_dim_tick(dim: &str) -> u64 {
+    let mut map = SERVER_TICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(dim.to_owned()).or_insert(0);
+    *entry += 1;
+    *entry
+}
 
 fn block_id(state: &str) -> &str {
     state.split('[').next().unwrap_or(state)
@@ -310,24 +330,21 @@ fn read_pot_container(host: &dyn Host, data: &Compound, meal: Option<&ItemStack>
 }
 
 fn find_campfire_result(host: &dyn Host, level: LevelRef, stack: &ItemStack) -> Option<(ItemStack, i32)> {
+    // Fast O(1) lookup for all vanilla + Farmer's Delight fryables (exact 600t campfire -> 120t FD skillet -> 4.0s at PACE=1.5!)
+    let id = stack.item().id(host);
+    if let Some(fry) = dishes::find_fry(id.as_str())
+        && let Some(out) = stack_from_id(host, fry.result, 1)
+    {
+        return Some((out, 600));
+    }
     const KIND: &str = "minecraft:campfire_cooking";
     if let Some(one) = ItemStack::new(stack.item(), 1)
         && let Ok(ident) = Identifier::parse(KIND)
         && let Ok(Some(found)) = level.recipe_for(host, &ident, &mod_api::RecipeInput::Single(one))
     {
-        let rid = found.recipe.to_string();
-        let orig = host
-            .recipes_of_type(KIND)
-            .iter()
-            .find(|r| r.id == rid)
-            .and_then(|r| r.cooking_time)
-            .unwrap_or(600) as i32;
-        return Some((found.output, orig.max(100)));
+        return Some((found.output, 600));
     }
-    let id = stack.item().id(host);
-    let fry = dishes::find_fry(id.as_str())?;
-    let out = stack_from_id(host, fry.result, 1)?;
-    Some((out, 600))
+    None
 }
 
 fn is_heated(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3], kind: u8) -> bool {
@@ -500,7 +517,7 @@ fn build_sync(
     let tag = be.data(host).unwrap_or_default();
     let heated = is_heated(host, level, pos, kind);
     let facing = facing_code(&bs);
-    let tick = *SERVER_TICK.lock().unwrap_or_else(|e| e.into_inner());
+    let tick = dim_tick(dim);
 
     let rt = RUNTIME
         .lock()
@@ -1311,6 +1328,7 @@ fn handle_skillet_action(
                 give_or_drop(host, level, player, pos, taken);
                 return;
             }
+            let is_egg = _id == "minecraft:egg";
             if set_slot(host, be, slot, Some(taken)) {
                 if kind == KIND_SKILLET {
                     set_skillet_by_hand(host, be, pos, true);
@@ -1324,6 +1342,9 @@ fn handle_skillet_action(
                 entry.fry_down = 0.0;
                 entry.fry_up = 0.0;
                 entry.fry_ready = false;
+                if is_egg {
+                    play_sound(host, level, "minecraft:entity.turtle.egg_crack", pos, 0.45, 1.5);
+                }
                 play_sound(host, level, "farmersdelight:block.skillet.add_food", pos, 0.75, 1.05);
                 if let Some(p) = PARTICLES.get() {
                     spawn_fx(host, level, pos, p.smoke, 1);
@@ -1355,6 +1376,7 @@ fn handle_skillet_action(
         OP_TOSS_OR_TAKE => {
             let Some(slot) = (0..cap).find(|&s| get_slot(&*host, be, s).is_some()) else { return };
             let Some(st) = get_slot(&*host, be, slot) else { return };
+            let is_one_sided = st.item().id(&*host).as_str() == "minecraft:egg";
             let (take_ready, tossed) = {
                 let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = rt.entry((dim.to_owned(), pos)).or_default();
@@ -1364,7 +1386,7 @@ fn handle_skillet_action(
                     entry.fry_ready = false;
                     entry.by_hand = false;
                     (true, false)
-                } else if tick.saturating_sub(entry.last_turn_tick) >= TURN_GAP {
+                } else if !is_one_sided && tick.saturating_sub(entry.last_turn_tick) >= TURN_GAP {
                     entry.last_turn_tick = tick;
                     std::mem::swap(&mut entry.fry_down, &mut entry.fry_up);
                     entry.toss_seq = entry.toss_seq.wrapping_add(1);
@@ -1506,6 +1528,7 @@ fn handle_stove_action(
                 found
             };
             let Some(st) = get_slot(&*host, be, spot as u32) else { return };
+            let is_one_sided = st.item().id(&*host).as_str() == "minecraft:egg";
             let (take_ready, turned, mask_arr) = {
                 let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = rt.entry((dim.to_owned(), pos)).or_default();
@@ -1516,7 +1539,7 @@ fn handle_stove_action(
                     entry.stove_ready[spot] = false;
                     entry.stove_by_hand[spot] = false;
                     (true, false, entry.stove_by_hand)
-                } else if tick.saturating_sub(entry.stove_last_turn[spot]) >= STOVE_TURN_GAP {
+                } else if !is_one_sided && tick.saturating_sub(entry.stove_last_turn[spot]) >= STOVE_TURN_GAP {
                     entry.stove_last_turn[spot] = tick;
                     entry.stove_by_hand[spot] = true;
                     std::mem::swap(&mut entry.stove_down[spot], &mut entry.stove_up[spot]);
@@ -1572,11 +1595,7 @@ fn handle_stove_action(
 
 fn server_tick_stations(host: &mut dyn ServerHost) {
     let dim = host.dimension().to_owned();
-    let tick = {
-        let mut t = SERVER_TICK.lock().unwrap_or_else(|e| e.into_inner());
-        *t += 1;
-        *t
-    };
+    let tick = advance_dim_tick(&dim);
 
     // 1. Drain incoming actions
     let actions: Vec<(PlayerRef, StationAction)> = {
@@ -1812,7 +1831,7 @@ impl Hooks for HandsOnDelight {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         let _ = PARTICLES.set(Particles {
             bubble: r.particle_key("minecraft:bubble_pop"),
-            smoke: r.particle_key("minecraft:campfire_cosy_smoke"),
+            smoke: r.particle_key("minecraft:smoke"),
             happy: r.particle_key("minecraft:happy_villager"),
         });
 
@@ -1921,8 +1940,25 @@ impl Hooks for HandsOnDelight {
             return Flow::Continue;
         }
 
+        // Exact `PotServing`: right-clicking a finished Cooking Pot from outside while holding its matching container
+        // (e.g. a Bowl for Tomato Sauce or Glass Bottle for Apple Cider) scoops directly into your hand without opening the station!
+        if kind == KIND_POT
+            && let Some(held) = click.stack
+            && held.count() > 0
+            && let Some(be) = host.block_entity(level, click.pos)
+        {
+            let tag = be.data(&*host).unwrap_or_default();
+            if let Some(m) = read_pot_meal(&*host, &tag)
+                && let Some(cont) = read_pot_container(&*host, &tag, Some(&m))
+                && held.item() == cont.item()
+            {
+                mark_main(pid);
+                return Flow::Continue;
+            }
+        }
+
         let dim = host.dimension().to_owned();
-        let tick = *SERVER_TICK.lock().unwrap_or_else(|e| e.into_inner());
+        let tick = dim_tick(&dim);
         {
             let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
             let entry = rt.entry((dim.clone(), click.pos)).or_default();
@@ -2031,6 +2067,30 @@ impl Hooks for HandsOnDelight {
         e: &mut ScreenMouseScrolledPreEvent<'_>,
     ) -> Flow {
         if station_ui::mouse_scrolled(host, e.scroll[1]) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn screen_key_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        e: &mut ScreenKeyPressedPreEvent<'_>,
+    ) -> Flow {
+        if station_ui::key_pressed(host, e.key) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn screen_char_typed_pre(
+        &self,
+        host: &dyn ClientHost,
+        e: &mut ScreenCharTypedPreEvent<'_>,
+    ) -> Flow {
+        if station_ui::char_typed(host, e.c) {
             Flow::Cancel
         } else {
             Flow::Continue

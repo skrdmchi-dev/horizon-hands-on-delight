@@ -11,6 +11,7 @@
 //!   missing tool = NO cutting, clicking takes item back; off-mark click knocks without cutting!)
 //! - Exact `SkilletBehavior` handle flick/click toss -> real 3D airborne 180° flip arc + searing tint!
 
+use crate::book3d;
 use crate::dishes::{self, CUT_RECIPES, DISHES, FRY_RECIPES, POT_RECIPES};
 use crate::net::{
     KIND_BOARD, KIND_POT, KIND_SKILLET, KIND_STOVE, OP_ADD_INV_SLOT, OP_ASSEMBLE, OP_CARVE_TOOL,
@@ -27,14 +28,8 @@ use std::time::Instant;
 
 pub(crate) const SCREEN_ID: &str = "handson_delight";
 
-/// Pocky's exact `RecipeBook.java` & `PotBehavior.java` constants
-const INK: u32 = 0xFF4A3418;
-const FADED_ICON: u32 = 0xFFB6A793;
-const WELL_READY: u32 = 0x55E0A83C;
-const WELL_PICKED: u32 = 0xFF8A5A2B;
-const WELL_HOVER: u32 = 0x35D4BA8A;
+/// Pocky's exact `PotBehavior.java` & bottom drawer constants
 const STAR_OPEN: u32 = 0xFFD08A1E;
-const STAR_SHUT: u32 = 0x555A3C18;
 const SLOT_BG: u32 = 0x8C1E140C;
 const PLATE_COLOR: u32 = 0x8C1E140C;
 const DIAL_COLOR: u32 = 0xFFFFCB6B;
@@ -54,8 +49,8 @@ const CALM_DRIFT: f32 = 0.05;
 
 /// Exact `BoardBehavior.java` cutting constants
 const BOARD_ITEM_SIZE: f32 = 10.0;
-const BOARD_SNAP: f32 = 2.0; // pixels snap distance to active dashed mark
-const BOARD_REACH: f32 = 4.2;
+const BOARD_SNAP: f32 = 2.6; // pixels snap distance to active dashed mark
+const BOARD_REACH: f32 = 4.4;
 
 /// Exact `SkilletBehavior.java` toss constants
 const SKILLET_CLICK: f32 = 0.35;
@@ -128,11 +123,83 @@ struct RewardAnim {
 }
 
 #[derive(Clone)]
-struct BookRecipe {
-    result_id: String,
-    label: String,
-    ingredients: Vec<String>,
-    container: String,
+pub(crate) struct BookRecipe {
+    pub result_id: String,
+    pub label: String,
+    pub ingredients: Vec<String>,
+    pub container: String,
+    pub cook_secs: u16,
+}
+
+#[derive(Clone)]
+pub(crate) struct BookRenderSnap {
+    pub kind: u8,
+    pub appear: f32,
+    pub open: f32,
+    pub flip: f32,
+    pub flip_way: i8,
+    pub flip_from_page: usize,
+    pub user_size: f32,
+    pub off_x: f32,
+    pub off_y: f32,
+    pub user_dist: f32,
+    pub user_tilt: f32,
+    pub held: f32,
+    pub rise_x: f32,
+    pub rise_y: f32,
+    pub book_tab: u8,
+    pub page: usize,
+    pub selected_idx: usize,
+    pub full_stars: u8,
+    pub filter_craftable: bool,
+    pub searching: bool,
+    pub search_query: String,
+    pub clock_s: f32,
+    pub recipes: Vec<(BookRecipe, bool)>,
+    pub bar_ids: Vec<String>,
+    pub hovered_grid: Option<usize>,
+    pub hovered_foot: i8,
+    pub hovered_board_tab: Option<usize>,
+    pub hovered_filter: bool,
+    pub hovered_search: bool,
+    pub hovered_ribbon: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BookHoldKind {
+    Move,
+    Resize,
+}
+
+#[derive(Clone, Copy)]
+struct BookHold {
+    kind: BookHoldKind,
+    start_rx: f32,
+    start_uy: f32,
+    start_off_x: f32,
+    start_off_y: f32,
+    start_size: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BookHover {
+    on_book: bool,
+    on_closed: bool,
+    on_corner: bool,
+    on_nothing: bool,
+    grid_slot: Option<usize>,
+    foot_side: i8, // -1 prev, +1 next, 0 none
+    board_tab: Option<usize>,
+    filter: bool,
+    search: bool,
+    slip: bool,
+    ribbon: bool,
+    on_right_dish: bool,
+    right_ing: Option<usize>,
+    ux: f32,
+    uy: f32,
+    world_rx: f32,
+    world_uy: f32,
 }
 
 struct ClientState {
@@ -148,10 +215,31 @@ struct ClientState {
     cur_cam_yaw: f32,
     cur_cam_pitch: f32,
     cur_cam_fov: f32,
-    /// Recipe book state
+    /// Exact Pocky 3D Floating, Opening, Page-Turning, Movable & Resizable Recipe Book state!
     book_tab: u8,
     book_page: usize,
     book_selected: usize,
+    book_wanted: bool,
+    book_open_anim: f32, // 0.0 (shut) -> 1.0 (open) over 0.31s
+    book_flip: f32,      // 0.0 -> 1.0 over 0.40s during 3D page turn
+    book_flip_way: i8,   // +1 forward, -1 backward
+    book_flip_from_page: usize,
+    // Persistent user-chosen 3D placement (`RecipeBook.java::kept`)
+    book_size: f32,      // 0.75..1.60 (default 1.0)
+    book_off_x: f32,     // blocks along book right axis
+    book_off_y: f32,     // blocks along book up axis
+    book_dist: f32,      // 0.65..1.45 (default 1.0)
+    book_tilt: f32,      // -25..+25 deg (default 0.0)
+    book_hold: Option<BookHold>,
+    book_held_anim: f32,
+    book_rise_x: f32,
+    book_rise_y: f32,
+    book_hover: BookHover,
+    book_filter_craftable: bool,
+    book_searching: bool,
+    book_query: String,
+    /// Skillet handle hover state (triggers crisp white 3D outline in `render3d.rs`)
+    handle_hovered: bool,
     /// Real carried item on cursor (picked up from bottom ingredient bar!)
     carried_slot: Option<u32>,
     /// Exact `PotBehavior` ladle state (ZERO auto-stir!)
@@ -223,6 +311,25 @@ impl Default for ClientState {
             book_tab: 0,
             book_page: 0,
             book_selected: 0,
+            book_wanted: true,
+            book_open_anim: 0.0,
+            book_flip: 1.0,
+            book_flip_way: 1,
+            book_flip_from_page: 0,
+            book_size: 1.0,
+            book_off_x: 0.0,
+            book_off_y: 0.0,
+            book_dist: 1.0,
+            book_tilt: 0.0,
+            book_hold: None,
+            book_held_anim: 0.0,
+            book_rise_x: 0.0,
+            book_rise_y: 0.0,
+            book_hover: BookHover::default(),
+            book_filter_craftable: false,
+            book_searching: false,
+            book_query: String::new(),
+            handle_hovered: false,
             carried_slot: None,
             stroking: false,
             held_by_click: false,
@@ -274,6 +381,54 @@ static STATE: LazyLock<Mutex<ClientState>> = LazyLock::new(Default::default);
 
 fn state() -> MutexGuard<'static, ClientState> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn book_render_snapshot(pos: [i32; 3]) -> Option<BookRenderSnap> {
+    let s = state();
+    if s.focused != Some(pos) {
+        return None;
+    }
+    let st = s.stations.get(&pos)?;
+    let recipes = filtered_recipes(s.book_tab, &s.bar_items, s.book_filter_craftable, &s.book_query);
+    let total_pages = recipes.len().div_ceil(12).max(1);
+    let page = s.book_page.min(total_pages - 1);
+    let selected_idx = s.book_selected.min(recipes.len().saturating_sub(1));
+    let stars_f = st.stir_stars_x100 as f32 / 100.0;
+    let full_stars = (stars_f + 1e-4).floor() as u8;
+    let appear = ((s.cam_blend - 0.25) / 0.75).clamp(0.0, 1.0);
+    let appear = appear * appear * (3.0 - 2.0 * appear);
+    Some(BookRenderSnap {
+        kind: st.kind,
+        appear,
+        open: s.book_open_anim,
+        flip: s.book_flip,
+        flip_way: s.book_flip_way,
+        flip_from_page: s.book_flip_from_page.min(total_pages - 1),
+        user_size: s.book_size,
+        off_x: s.book_off_x,
+        off_y: s.book_off_y,
+        user_dist: s.book_dist,
+        user_tilt: s.book_tilt,
+        held: s.book_held_anim,
+        rise_x: s.book_rise_x,
+        rise_y: s.book_rise_y,
+        book_tab: s.book_tab,
+        page,
+        selected_idx,
+        full_stars,
+        filter_craftable: s.book_filter_craftable,
+        searching: s.book_searching,
+        search_query: s.book_query.clone(),
+        clock_s: s.started_at.elapsed().as_secs_f32(),
+        recipes,
+        bar_ids: s.bar_items.iter().map(|e| e.id.clone()).collect(),
+        hovered_grid: s.book_hover.grid_slot,
+        hovered_foot: s.book_hover.foot_side,
+        hovered_board_tab: s.book_hover.board_tab,
+        hovered_filter: s.book_hover.filter,
+        hovered_search: s.book_hover.search,
+        hovered_ribbon: s.book_hover.ribbon,
+    })
 }
 
 pub(crate) fn pot_render_snapshot(pos: [i32; 3]) -> Option<PotRenderSnap> {
@@ -449,6 +604,17 @@ pub(crate) fn on_sync(mut sync: StationSync) {
         };
         s.book_page = 0;
         s.book_selected = 0;
+        s.book_wanted = true;
+        s.book_open_anim = 0.0;
+        s.book_flip = 1.0;
+        s.book_hold = None;
+        s.book_held_anim = 0.0;
+        s.book_rise_x = 0.0;
+        s.book_rise_y = 0.0;
+        s.book_hover = BookHover::default();
+        s.book_searching = false;
+        s.book_query.clear();
+        s.handle_hovered = false;
     }
 }
 
@@ -568,8 +734,256 @@ fn cursor_on_station_plane(
     Some([lx as f32, lz as f32])
 }
 
+/// Intersect screen mouse ray with the exact 3D tilted plane of the floating Recipe Book!
+/// Returns `(world_rx, world_uy, bx, by, ux, uy)` where:
+/// - `(world_rx, world_uy)` = unscaled offset in blocks along book `(right, up)` (for drag-move!),
+/// - `(bx, by)` = scaled book-model coords (`bx in -PAGE_W..+PAGE_W`, `by in -PAGE_H/2..+PAGE_H/2`),
+/// - `(ux, uy)` = Pocky page units (`ux in 0..144`, `uy in -14..96`).
+fn ray_on_book_plane(s: &ClientState, st: &StationSync) -> Option<(f32, f32, f32, f32, f32, f32)> {
+    let [w, h] = s.last_size;
+    if w <= 1.0 || h <= 1.0 {
+        return None;
+    }
+    let aspect = (w / h) as f64;
+    let half_tan = ((s.cur_cam_fov as f64) * 0.5).to_radians().tan();
+    let ndc_x = (2.0 * (s.mouse[0] as f64) / (w as f64)) - 1.0;
+    let ndc_y = 1.0 - (2.0 * (s.mouse[1] as f64) / (h as f64));
+
+    let yaw = (s.cur_cam_yaw as f64).to_radians();
+    let pitch = (s.cur_cam_pitch as f64).to_radians();
+    let fwd = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+    let right_raw = [-fwd[2], 0.0, fwd[0]];
+    let rl = (right_raw[0] * right_raw[0] + right_raw[2] * right_raw[2]).sqrt().max(1e-6);
+    let right = [right_raw[0] / rl, 0.0, right_raw[2] / rl];
+    let up = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    ];
+    let ray = [
+        fwd[0] + right[0] * (ndc_x * aspect * half_tan) + up[0] * (ndc_y * half_tan),
+        fwd[1] + right[1] * (ndc_x * aspect * half_tan) + up[1] * (ndc_y * half_tan),
+        fwd[2] + right[2] * (ndc_x * aspect * half_tan) + up[2] * (ndc_y * half_tan),
+    ];
+
+    let wf = book3d::world_frame(
+        [st.x, st.y, st.z],
+        st.kind,
+        st.facing,
+        s.book_size,
+        s.book_off_x,
+        s.book_off_y,
+        s.book_dist,
+        s.book_tilt,
+        s.book_held_anim,
+    );
+    let denom = ray[0] * wf.normal[0] + ray[1] * wf.normal[1] + ray[2] * wf.normal[2];
+    if denom.abs() < 1e-5 {
+        return None;
+    }
+    let to_o = [
+        wf.origin[0] - s.cur_cam_pos[0],
+        wf.origin[1] - s.cur_cam_pos[1],
+        wf.origin[2] - s.cur_cam_pos[2],
+    ];
+    let t = (to_o[0] * wf.normal[0] + to_o[1] * wf.normal[1] + to_o[2] * wf.normal[2]) / denom;
+    if t <= 0.0 || t > 16.0 {
+        return None;
+    }
+    let hit = [
+        s.cur_cam_pos[0] + ray[0] * t - wf.origin[0],
+        s.cur_cam_pos[1] + ray[1] * t - wf.origin[1],
+        s.cur_cam_pos[2] + ray[2] * t - wf.origin[2],
+    ];
+    let world_rx = (hit[0] * wf.right[0] + hit[1] * wf.right[1] + hit[2] * wf.right[2]) as f32;
+    let world_uy = (hit[0] * wf.up[0] + hit[1] * wf.up[1] + hit[2] * wf.up[2]) as f32;
+    let bx = (world_rx as f64 / wf.scale) as f32;
+    let by = (world_uy as f64 / wf.scale) as f32;
+    let ux = (bx + book3d::PAGE_W) / book3d::UNIT;
+    let uy = (book3d::PAGE_H * 0.5 - by) / book3d::UNIT;
+    Some((world_rx, world_uy, bx, by, ux, uy))
+}
+
+fn compute_book_hover(s: &ClientState, st: &StationSync) -> BookHover {
+    let mut hv = BookHover::default();
+    let Some((world_rx, world_uy, bx, by, ux, uy)) = ray_on_book_plane(s, st) else {
+        return hv;
+    };
+    hv.world_rx = world_rx;
+    hv.world_uy = world_uy;
+    hv.ux = ux;
+    hv.uy = uy;
+
+    if !s.book_wanted {
+        if bx.abs() <= book3d::PAGE_W * 0.72 && by.abs() <= book3d::PAGE_H * 0.65 {
+            hv.on_closed = true;
+            hv.on_book = true;
+        }
+        return hv;
+    }
+    if s.book_open_anim < 0.75 {
+        return hv;
+    }
+
+    // Overall 3D book cover + tabs bounding area
+    let on_cover = ux >= -12.0 && ux <= 156.0 && uy >= -book3d::TAB_HIGH - 4.0 && uy <= 108.0;
+    if !on_cover {
+        return hv;
+    }
+    hv.on_book = true;
+
+    let recipes = filtered_recipes(s.book_tab, &s.bar_items, s.book_filter_craftable, &s.book_query);
+    let total_pages = recipes.len().div_ceil(12).max(1);
+    let page = s.book_page.min(total_pages - 1);
+    let page_len = recipes.len().saturating_sub(page * 12).min(12);
+
+    // 1. Red bookmark ribbon (closes book, exact `RecipeBook.java`)
+    let rx_rel = ux - book3d::UNITS_WIDE;
+    if rx_rel >= book3d::RIBBON_X - 2.0
+        && rx_rel <= book3d::RIBBON_X + book3d::RIBBON_W + 2.0
+        && uy >= -2.5
+        && uy <= book3d::RIBBON_H + 2.0
+    {
+        hv.ribbon = true;
+        return hv;
+    }
+
+    // 2. Top-right brass corner (resizes 3D book + 5° corner lift!)
+    if ux >= 140.0 && ux <= 156.0 && uy >= -10.0 && uy <= 14.0 {
+        hv.on_corner = true;
+        hv.on_nothing = true;
+        return hv;
+    }
+
+    // 3. Top-right Filter & Search tabs
+    if uy >= -book3d::TAB_HIGH - 1.0 && uy < 0.0 {
+        if rx_rel >= book3d::FILTER_X && rx_rel <= book3d::FILTER_X + book3d::TAB_WIDE {
+            hv.filter = true;
+            return hv;
+        }
+        if rx_rel >= book3d::SEARCH_X && rx_rel <= book3d::SEARCH_X + book3d::TAB_WIDE {
+            hv.search = true;
+            return hv;
+        }
+        if s.book_searching && ux >= 2.0 && ux <= 70.0 && uy >= -book3d::SLIP_HIGH - 1.0 {
+            hv.slip = true;
+            return hv;
+        }
+        if !s.book_searching && st.kind == KIND_BOARD {
+            if ux >= book3d::GRID_X && ux <= book3d::GRID_X + book3d::TAB_WIDE {
+                hv.board_tab = Some(0);
+                return hv;
+            }
+            if ux >= book3d::GRID_X + book3d::TAB_PITCH
+                && ux <= book3d::GRID_X + book3d::TAB_PITCH + book3d::TAB_WIDE
+            {
+                hv.board_tab = Some(1);
+                return hv;
+            }
+        }
+    }
+
+    // 4. Left page 3×4 recipe grid
+    if ux >= book3d::GRID_X && ux < book3d::GRID_X + 3.0 * book3d::PITCH && uy >= book3d::GRID_Y && uy < book3d::GRID_Y + 4.0 * book3d::PITCH {
+        let col = ((ux - book3d::GRID_X) / book3d::PITCH) as usize;
+        let row = ((uy - book3d::GRID_Y) / book3d::PITCH) as usize;
+        let in_x = (ux - book3d::GRID_X) - col as f32 * book3d::PITCH;
+        let in_y = (uy - book3d::GRID_Y) - row as f32 * book3d::PITCH;
+        let slot = row * 3 + col;
+        if col < 3 && row < 4 && in_x <= book3d::WELL_SIZE && in_y <= book3d::WELL_SIZE && slot < page_len {
+            hv.grid_slot = Some(slot);
+            return hv;
+        }
+    }
+
+    // 5. Left page footer (`<` / `>`, exact `RecipeBook.java::footSide`)
+    if total_pages > 1 && ux >= 0.0 && ux < book3d::UNITS_WIDE && uy >= book3d::FOOT_TOP && uy <= book3d::UNITS_HIGH {
+        hv.foot_side = if ux < book3d::FOOT_MIDDLE { -1 } else { 1 };
+        return hv;
+    }
+
+    // 6. Right page dish header & ingredient wells
+    if rx_rel >= 6.0 && rx_rel <= book3d::UNITS_WIDE - 3.0 && uy >= 4.0 && uy <= 78.0 {
+        let sel_idx = s.book_selected.min(recipes.len().saturating_sub(1));
+        if let Some((rec, _)) = recipes.get(sel_idx) {
+            if uy >= 4.0 && uy <= 24.0 {
+                hv.on_right_dish = true;
+                return hv;
+            }
+            let rw = book3d::UNITS_WIDE - 9.0;
+            let ty_base = if st.kind == KIND_POT { 42.2 } else { 35.2 };
+            let cnt = rec.ingredients.len().min(6);
+            for i in 0..cnt {
+                let col = (i % 3) as f32;
+                let row = (i / 3) as f32;
+                let row_n = if i < 3 { cnt.min(3) } else { cnt.saturating_sub(3).min(3) } as f32;
+                let pitch = 17.5f32;
+                let ix = 6.0 + (rw - row_n * pitch) * 0.5 + col * pitch;
+                let iy = ty_base + row * 17.5;
+                if rx_rel >= ix && rx_rel <= ix + 16.0 && uy >= iy && uy <= iy + 16.0 {
+                    hv.right_ing = Some(i);
+                    return hv;
+                }
+            }
+        }
+    }
+
+    // Anywhere else on the 3D book cover/margins -> drag to move or right-click to reset!
+    hv.on_nothing = true;
+    hv
+}
+
+fn trigger_book_flip(s: &mut ClientState, delta: i32, wrap: bool) {
+    let recipes = filtered_recipes(s.book_tab, &s.bar_items, s.book_filter_craftable, &s.book_query);
+    let total_pages = recipes.len().div_ceil(12).max(1);
+    if total_pages <= 1 {
+        return;
+    }
+    let cur = s.book_page.min(total_pages - 1) as i32;
+    let next = if wrap {
+        (cur + delta).rem_euclid(total_pages as i32) as usize
+    } else {
+        (cur + delta).clamp(0, total_pages as i32 - 1) as usize
+    };
+    if next != s.book_page {
+        s.book_flip_from_page = s.book_page;
+        s.book_page = next;
+        s.book_flip_way = if delta >= 0 { 1 } else { -1 };
+        s.book_flip = 0.0;
+    }
+}
+
+fn apply_book_hold(s: &mut ClientState, st: &StationSync) {
+    let Some(hold) = s.book_hold else { return };
+    // Compute pointer against the START plane so moving doesn't feedback-oscillate!
+    let tmp_off_x = s.book_off_x;
+    let tmp_off_y = s.book_off_y;
+    let tmp_size = s.book_size;
+    s.book_off_x = hold.start_off_x;
+    s.book_off_y = hold.start_off_y;
+    s.book_size = hold.start_size;
+    let ray_hit = ray_on_book_plane(s, st);
+    s.book_off_x = tmp_off_x;
+    s.book_off_y = tmp_off_y;
+    s.book_size = tmp_size;
+
+    if let Some((wrx, wuy, _, _, _, _)) = ray_hit {
+        match hold.kind {
+            BookHoldKind::Move => {
+                s.book_off_x = (hold.start_off_x + (wrx - hold.start_rx)).clamp(-0.65, 1.45);
+                s.book_off_y = (hold.start_off_y + (wuy - hold.start_uy)).clamp(-0.55, 0.55);
+            }
+            BookHoldKind::Resize => {
+                let start_d = hold.start_rx.hypot(hold.start_uy).max(0.08);
+                let cur_d = wrx.hypot(wuy).max(0.08);
+                s.book_size = (hold.start_size * (cur_d / start_d)).clamp(0.75, 1.60);
+            }
+        }
+    }
+}
+
 /// Update continuous physics each frame: exact `PotBehavior.moveSpoon`, `BoardBehavior` live knife aim,
-/// and `SkilletBehavior` toss flight arc!
+/// `SkilletBehavior` toss flight arc, and `RecipeBook` 3D cover opening, 3D page turning, and drag-move/resize!
 fn step_frame_physics(s: &mut ClientState) {
     let now = Instant::now();
     let dt = now.duration_since(s.last_frame).as_secs_f32().clamp(0.0, 0.05);
@@ -713,7 +1127,38 @@ fn step_frame_physics(s: &mut ClientState) {
         }
     }
 
-    // 3. Skillet & Stove airborne flip arc progression
+    // 3. Skillet handle hover detection + Skillet & Stove airborne flip arc progression
+    if st.kind == KIND_SKILLET {
+        let plane_y = st.y as f64 + 2.0 / 16.0;
+        s.handle_hovered = cursor_on_station_plane(s, &st, plane_y)
+            .is_some_and(|[lx, lz]| lx.abs() <= 2.6 && (6.0..=20.0).contains(&lz));
+    } else {
+        s.handle_hovered = false;
+    }
+
+    // 4. Exact `RecipeBook.java` 3D book opening, 3D page turning, drag-to-move, corner-drag-to-resize & corner-rise tilt!
+    let open_target = if s.book_wanted && s.cam_blend >= 0.72 { 1.0f32 } else { 0.0f32 };
+    let open_step = dt / 0.31; // exact `OPEN_TIME = 0.31s`
+    if s.book_open_anim < open_target {
+        s.book_open_anim = (s.book_open_anim + open_step).min(open_target);
+    } else if s.book_open_anim > open_target {
+        s.book_open_anim = (s.book_open_anim - open_step).max(open_target);
+    }
+    if s.book_flip < 1.0 {
+        s.book_flip = (s.book_flip + dt / 0.40).min(1.0); // exact `FLIP_TIME = 0.40s`
+    }
+
+    // Update 3D book hover & active drag (move / corner resize)
+    apply_book_hold(s, &st);
+    s.book_hover = compute_book_hover(s, &st);
+
+    let step = (dt * 14.0).min(1.0);
+    s.book_held_anim += ((if s.book_hold.is_some() { 1.0 } else { 0.0 }) - s.book_held_anim) * step;
+    let want_rise = matches!(s.book_hold, Some(BookHold { kind: BookHoldKind::Resize, .. }))
+        || (s.book_hold.is_none() && s.book_hover.on_corner);
+    s.book_rise_x += ((if want_rise { 1.0 } else { 0.0 }) - s.book_rise_x) * step;
+    s.book_rise_y += ((if want_rise { 1.0 } else { 0.0 }) - s.book_rise_y) * step;
+
     if s.toss_age >= 0.0 {
         s.toss_age += dt;
         let flight = 0.32 + 0.12 * s.toss_strength;
@@ -832,28 +1277,55 @@ pub(crate) fn camera_pose(
     let t = u * u * (3.0 - 2.0 * u);
     let tf = t as f64;
 
-    let (fx, fz, target_yaw) = match st.facing {
-        0 => (0.0, -1.0, 0.0f32),
-        1 => (1.0, 0.0, 90.0f32),
-        2 => (0.0, 1.0, 180.0f32),
-        _ => (-1.0, 0.0, -90.0f32),
+    // Exact Pocky scene JSON camera poses (`cooking_pot.json`, `cutting_board.json`, `skillet.json`, `stove.json`).
+    // CRITICAL (`skillet.json` line 3): Skillet faces the way its placer looked, so its handle extends to +Z
+    // (toward the cook) — camera stands on the HANDLE SIDE (`[8, 40, 50]` looking at `[8, 1, 14]`)!
+    let (target_pos, target_yaw, target_pitch) = if st.kind == KIND_SKILLET {
+        // Handle direction in world space (blockstates/skillet.json: north=+Z, east=-X, south=-Z, west=+X)
+        let (hx, hz, yaw_deg) = match st.facing {
+            0 => (0.0, 1.0, 180.0f32),
+            1 => (-1.0, 0.0, -90.0f32),
+            2 => (0.0, -1.0, 0.0f32),
+            _ => (1.0, 0.0, 90.0f32),
+        };
+        let cam_dist: f64 = 42.0 / 16.0; // (50 - 8) / 16
+        let tgt_dist: f64 = 6.0 / 16.0; // (14 - 8) / 16
+        let dist_up: f64 = 40.0 / 16.0;
+        let target_y: f64 = 1.0 / 16.0;
+        let pitch_deg = (dist_up - target_y).atan2(cam_dist - tgt_dist).to_degrees() as f32;
+        (
+            [
+                st.x as f64 + 0.5 + hx * cam_dist,
+                st.y as f64 + dist_up,
+                st.z as f64 + 0.5 + hz * cam_dist,
+            ],
+            yaw_deg,
+            pitch_deg,
+        )
+    } else {
+        let (fx, fz, yaw_deg) = match st.facing {
+            0 => (0.0, -1.0, 0.0f32),
+            1 => (1.0, 0.0, 90.0f32),
+            2 => (0.0, 1.0, 180.0f32),
+            _ => (-1.0, 0.0, -90.0f32),
+        };
+        let (dist_front, dist_up, target_y): (f64, f64, f64) = match st.kind {
+            KIND_POT => (1.8125, 2.5625, 6.5 / 16.0),
+            KIND_BOARD => (1.8125, 2.21875, 1.0 / 16.0),
+            KIND_STOVE => (1.8125, 3.15625, 1.0),
+            _ => (1.8125, 2.80, 1.0),
+        };
+        let pitch_deg = (dist_up - target_y).atan2(dist_front).to_degrees() as f32;
+        (
+            [
+                st.x as f64 + 0.5 + fx * dist_front,
+                st.y as f64 + dist_up,
+                st.z as f64 + 0.5 + fz * dist_front,
+            ],
+            yaw_deg,
+            pitch_deg,
+        )
     };
-
-    // Exact Pocky scene JSON camera poses (`cooking_pot.json`, `cutting_board.json`, `skillet.json`, `stove.json`)
-    let (dist_front, dist_up, target_y): (f64, f64, f64) = match st.kind {
-        KIND_POT => (1.8125, 2.5625, 6.5 / 16.0),
-        KIND_BOARD => (1.8125, 2.21875, 1.0 / 16.0),
-        KIND_SKILLET => (2.25, 2.50, 1.0 / 16.0),
-        KIND_STOVE => (1.8125, 3.15625, 1.0),
-        _ => (1.8125, 2.80, 1.0),
-    };
-    let target_pitch = (dist_up - target_y).atan2(dist_front).to_degrees() as f32;
-
-    let target_pos = [
-        st.x as f64 + 0.5 + fx * dist_front,
-        st.y as f64 + dist_up,
-        st.z as f64 + 0.5 + fz * dist_front,
-    ];
     let start_pos = s.start_cam_pos.unwrap_or(*position);
     position[0] = start_pos[0] + (target_pos[0] - start_pos[0]) * tf;
     position[1] = start_pos[1] + (target_pos[1] - start_pos[1]) * tf;
@@ -873,15 +1345,16 @@ pub(crate) fn camera_pose(
 }
 
 pub(crate) fn draw_world(draw: &mut dyn WorldDrawContext, camera: [f64; 3]) {
-    let (stations, focused, over_mark) = {
+    let (stations, focused, over_mark, handle_hovered) = {
         let s = state();
         (
             s.stations.values().cloned().collect::<Vec<_>>(),
             s.focused,
             s.knife_over_mark,
+            s.handle_hovered,
         )
     };
-    render3d::draw_stations(draw, camera, &stations, focused, over_mark);
+    render3d::draw_stations(draw, camera, &stations, focused, over_mark, handle_hovered);
 }
 
 fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
@@ -893,6 +1366,7 @@ fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
                 label: r.label.to_owned(),
                 ingredients: r.ingredients.iter().map(|a| a[0].to_owned()).collect(),
                 container: r.container.to_owned(),
+                cook_secs: dishes::pot_cook_secs(r.result),
             })
             .collect(),
         1 => DISHES
@@ -905,6 +1379,7 @@ fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
                     label: r.label.to_owned(),
                     ingredients: ing,
                     container: String::new(),
+                    cook_secs: 0,
                 }
             })
             .collect(),
@@ -919,6 +1394,7 @@ fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
                 } else {
                     "farmersdelight:iron_knife".to_owned()
                 },
+                cook_secs: 0,
             })
             .collect(),
         _ => FRY_RECIPES
@@ -928,6 +1404,7 @@ fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
                 label: r.label.to_owned(),
                 ingredients: vec![r.input.to_owned()],
                 container: String::new(),
+                cook_secs: 4, // exact `SkilletCooking`: 600*0.2 / 1.5 = 80t = 4 s!
             })
             .collect(),
     }
@@ -937,12 +1414,30 @@ fn can_craft_recipe(rec: &BookRecipe, bar: &[InvEntry]) -> bool {
     !rec.ingredients.is_empty() && rec.ingredients.iter().all(|ing| bar.iter().any(|e| e.id == *ing))
 }
 
-fn sorted_recipes(tab: u8, bar: &[InvEntry]) -> Vec<(BookRecipe, bool)> {
+fn filtered_recipes(
+    tab: u8,
+    bar: &[InvEntry],
+    only_craftable: bool,
+    query: &str,
+) -> Vec<(BookRecipe, bool)> {
+    let q = query.trim().to_lowercase();
     let mut list: Vec<(BookRecipe, bool)> = recipes_for_tab(tab)
         .into_iter()
         .map(|r| {
             let ready = can_craft_recipe(&r, bar);
             (r, ready)
+        })
+        .filter(|(r, ready)| {
+            if only_craftable && !*ready {
+                return false;
+            }
+            if !q.is_empty() {
+                let hay = format!("{} {}", r.label, r.result_id).to_lowercase();
+                if !hay.contains(&q) {
+                    return false;
+                }
+            }
+            true
         })
         .collect();
     list.sort_by_key(|(_, ready)| !*ready);
@@ -950,47 +1445,12 @@ fn sorted_recipes(tab: u8, bar: &[InvEntry]) -> Vec<(BookRecipe, bool)> {
 }
 
 struct Layout {
-    book: [f32; 4],
-    tabs: [[f32; 4]; 4],
-    grid: Vec<[f32; 4]>,
-    prev_btn: [f32; 4],
-    next_btn: [f32; 4],
-    fill_btn: [f32; 4],
-    ribbon_btn: [f32; 4],
     bar_slots: Vec<[f32; 4]>,
     center_zone: [f32; 4],
 }
 
 fn compute_layout(size: [f32; 2], bar_len: usize) -> Layout {
     let [w, h] = size;
-    let bw = 132.0f32;
-    let bh = 94.0f32;
-    let bx = 10.0f32;
-    let by = ((h - bh) * 0.48).max(24.0);
-    let book = [bx, by, bw, bh];
-
-    let mut tabs = [[0.0; 4]; 4];
-    for i in 0..4 {
-        tabs[i] = [bx + 5.0 + i as f32 * 16.0, by - 17.0, 15.0, 15.0];
-    }
-
-    let mut grid = Vec::with_capacity(12);
-    for row in 0..4 {
-        for col in 0..3 {
-            grid.push([
-                bx + 7.0 + col as f32 * 18.0,
-                by + 7.0 + row as f32 * 17.5,
-                16.0,
-                16.0,
-            ]);
-        }
-    }
-
-    let prev_btn = [bx + 8.0, by + bh - 14.0, 14.0, 12.0];
-    let next_btn = [bx + 42.0, by + bh - 14.0, 16.0, 12.0];
-    let ribbon_btn = [bx + bw - 12.0, by + 1.0, 8.0, 15.0];
-    let fill_btn = [bx + bw * 0.5 + 3.0, by + 15.0, bw * 0.5 - 6.0, bh - 18.0];
-
     let shown = bar_len.min(18);
     let per_row = 9usize;
     let slot_w = 18.0f32;
@@ -1012,18 +1472,11 @@ fn compute_layout(size: [f32; 2], bar_len: usize) -> Layout {
         bar_slots.push([rx + c as f32 * (slot_w + gap), ry, slot_w, slot_w]);
     }
 
-    let cz_w = (w * 0.46).clamp(150.0, 320.0);
-    let cz_h = (h * 0.66).clamp(130.0, 280.0);
-    let center_zone = [(w - cz_w) * 0.52, (h - cz_h) * 0.46, cz_w, cz_h];
+    let cz_w = (w * 0.62).clamp(160.0, 420.0);
+    let cz_h = (h * 0.72).clamp(140.0, 320.0);
+    let center_zone = [(w - cz_w) * 0.50, (h - cz_h) * 0.45, cz_w, cz_h];
 
     Layout {
-        book,
-        tabs,
-        grid,
-        prev_btn,
-        next_btn,
-        fill_btn,
-        ribbon_btn,
         bar_slots,
         center_zone,
     }
@@ -1054,47 +1507,6 @@ fn draw_item_id_tinted(
         }
     }
     let _ = d.item(key, pos, size);
-}
-
-fn draw_rect_border(d: &mut dyn DrawContext, r: [f32; 4], fill: u32, border: u32) {
-    if fill >> 24 != 0 {
-        d.fill(r, fill);
-    }
-    let [x, y, w, h] = r;
-    d.fill([x, y, w, 1.0], border);
-    d.fill([x, y + h - 1.0, w, 1.0], border);
-    d.fill([x, y, 1.0, h], border);
-    d.fill([x + w - 1.0, y, 1.0, h], border);
-}
-
-fn wrap_two_lines(label: &str, max_chars: usize) -> Vec<String> {
-    if label.len() <= max_chars {
-        return vec![label.to_owned()];
-    }
-    let words: Vec<&str> = label.split_whitespace().collect();
-    if words.len() < 2 {
-        return vec![label.to_owned()];
-    }
-    let mut line1 = String::new();
-    let mut line2 = String::new();
-    for w in words {
-        if line1.is_empty() || (line1.len() + 1 + w.len() <= max_chars && line2.is_empty()) {
-            if !line1.is_empty() {
-                line1.push(' ');
-            }
-            line1.push_str(w);
-        } else {
-            if !line2.is_empty() {
-                line2.push(' ');
-            }
-            line2.push_str(w);
-        }
-    }
-    if line2.is_empty() {
-        vec![line1]
-    } else {
-        vec![line1, line2]
-    }
 }
 
 pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &ScreenView<'_>) {
@@ -1133,12 +1545,28 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         st
     };
 
-    let (book_tab, book_page, book_selected, bar_items, carried_slot, knife_visible, rewards) = {
+    let (
+        book_tab,
+        book_page,
+        book_selected,
+        book_hover,
+        filter_craftable,
+        searching,
+        search_query,
+        bar_items,
+        carried_slot,
+        knife_visible,
+        rewards,
+    ) = {
         let s = state();
         (
             s.book_tab,
             s.book_page,
             s.book_selected,
+            s.book_hover,
+            s.book_filter_craftable,
+            s.book_searching,
+            s.book_query.clone(),
             s.bar_items.clone(),
             s.carried_slot,
             s.knife_visible,
@@ -1146,194 +1574,66 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         )
     };
     let lay = compute_layout(size, bar_items.len());
-    let recipes = sorted_recipes(book_tab, &bar_items);
-    let per_page = 12usize;
-    let total_pages = recipes.len().div_ceil(per_page).max(1);
+    let recipes = filtered_recipes(book_tab, &bar_items, filter_craftable, &search_query);
+    let total_pages = recipes.len().div_ceil(12).max(1);
     let page = book_page.min(total_pages - 1);
-    let page_slice = &recipes[page * per_page..((page + 1) * per_page).min(recipes.len())];
     let sel_idx = book_selected.min(recipes.len().saturating_sub(1));
-    let selected = recipes.get(sel_idx);
     let stars_f = st.stir_stars_x100 as f32 / 100.0;
-    let full_stars = (stars_f + 1e-4).floor() as u8;
 
+    // 3D Recipe Book hover tooltip (the Recipe Book itself is rendered 100% in 3D world space by `book3d::draw_book`!)
     let mut hover_tip: Option<String> = None;
-
-    // ── 1. Top Paper Category Tabs ──
-    let tab_icons = [
-        ("farmersdelight:cooking_pot", "Cooking Pot"),
-        ("farmersdelight:chicken_sandwich", "Dishes"),
-        ("farmersdelight:iron_knife", "Cutting"),
-        ("farmersdelight:skillet", "Skillet"),
-    ];
-    for (i, (icon, tip)) in tab_icons.iter().enumerate() {
-        let mut tr = lay.tabs[i];
-        let active_tab = i as u8 == book_tab;
-        if !active_tab {
-            tr[1] += 1.5;
-            tr[3] -= 1.5;
-        }
-        d.sprite(
-            "handson_delight:gui/recipe_book_paper",
-            [8.0, 8.0, 32.0, 24.0],
-            tr,
-            Some(if active_tab { 0xFFFFFFFF } else { 0xFFD4C6AA }),
-        );
-        d.fill([tr[0], tr[1], tr[2], 1.0], 0x905A3C18);
-        d.fill([tr[0], tr[1], 1.0, tr[3]], 0x905A3C18);
-        d.fill([tr[0] + tr[2] - 1.0, tr[1], 1.0, tr[3]], 0x905A3C18);
-        draw_item_id_tinted(h, d, icon, [tr[0] + 2.5, tr[1] + 1.5], 10.0, None);
-        if hit(tr, mouse) {
-            hover_tip = Some((*tip).to_owned());
-        }
-    }
-
-    // ── 2. MIT Leather Recipe Book Cover + Parchment Pages + Red Bookmark Ribbon ──
-    let [bx, by, bw, bh] = lay.book;
-    let cover = [bx - 4.0, by - 4.0, bw + 8.0, bh + 8.0];
-    d.sprite("handson_delight:gui/recipe_book", [0.0, 0.0, 52.0, 41.0], cover, None);
-    for (cx, cy) in [
-        (bx - 5.0, by - 5.0),
-        (bx + bw - 2.0, by - 5.0),
-        (bx - 5.0, by + bh - 2.0),
-        (bx + bw - 2.0, by + bh - 2.0),
-    ] {
-        d.sprite("handson_delight:gui/recipe_book", [84.0, 48.0, 8.0, 5.0], [cx, cy, 7.0, 6.0], None);
-    }
-
-    let half_w = bw * 0.5;
-    d.sprite("handson_delight:gui/recipe_book_paper", [0.0, 0.0, 72.0, 96.0], [bx, by, half_w, bh], None);
-    d.sprite("handson_delight:gui/recipe_book_paper", [0.0, 0.0, 72.0, 96.0], [bx + half_w, by, half_w, bh], None);
-    d.fill([bx + half_w - 2.0, by, 4.0, bh], 0x285A3C18);
-    d.fill([bx + half_w - 0.5, by, 1.0, bh], 0x55402610);
-
-    let ribbon_hov = hit(lay.ribbon_btn, mouse);
-    d.sprite(
-        "handson_delight:gui/recipe_book_paper",
-        [if ribbon_hov { 88.0 } else { 80.0 }, 0.0, 6.0, 13.0],
-        [bx + bw - 11.0, by + 1.0, 6.0, 13.0],
-        None,
-    );
-    if ribbon_hov {
-        hover_tip = Some("Close".to_owned());
-    }
-
-    // Left page: 3×4 recipe grid
-    for (i, (rec, ready)) in page_slice.iter().enumerate() {
-        let cell = lay.grid[i];
-        let global_idx = page * per_page + i;
-        let is_sel = global_idx == sel_idx;
-        let is_hov = hit(cell, mouse);
-        if is_sel {
-            draw_rect_border(d, cell, if *ready { WELL_READY } else { WELL_HOVER }, WELL_PICKED);
-        } else if *ready {
-            d.fill(cell, 0x30E0A83C);
-        } else if is_hov {
-            draw_rect_border(d, cell, WELL_HOVER, 0x808A5A2B);
+    if book_hover.on_closed {
+        hover_tip = Some("Open Recipe Book".to_owned());
+    } else if book_hover.ribbon {
+        hover_tip = Some("Close Book".to_owned());
+    } else if book_hover.filter {
+        hover_tip = Some(if filter_craftable {
+            "Showing what you can make".to_owned()
         } else {
-            d.fill(cell, 0x165A3C18);
-        }
-        draw_item_id_tinted(
-            h,
-            d,
-            &rec.result_id,
-            [cell[0], cell[1]],
-            16.0,
-            if *ready { None } else { Some(FADED_ICON) },
-        );
-        if is_hov {
-            hover_tip = Some(rec.label.clone());
-        }
+            "Showing all".to_owned()
+        });
+    } else if book_hover.search {
+        hover_tip = Some(if searching { "Clear search".to_owned() } else { "Search".to_owned() });
+    } else if let Some(bt) = book_hover.board_tab {
+        hover_tip = Some(if bt == 0 { "Dishes".to_owned() } else { "Cutting".to_owned() });
+    } else if let Some(slot) = book_hover.grid_slot
+        && let Some((rec, _)) = recipes.get(page * 12 + slot)
+    {
+        hover_tip = Some(rec.label.clone());
+    } else if book_hover.on_right_dish
+        && let Some((rec, _)) = recipes.get(sel_idx)
+    {
+        hover_tip = Some(rec.label.clone());
+    } else if let Some(ii) = book_hover.right_ing
+        && let Some((rec, _)) = recipes.get(sel_idx)
+        && let Some(ing_id) = rec.ingredients.get(ii)
+    {
+        hover_tip = Some(dishes::pretty_name(ing_id));
+    } else if book_hover.on_corner {
+        hover_tip = Some("Drag corner to resize".to_owned());
     }
 
-    if page > 0 {
-        d.text_scaled("<", [lay.prev_btn[0] + 4.0, lay.prev_btn[1] + 2.0], 0xFF7B5B36, false, 0.8);
-    }
-    let page_txt = format!("{}", page + 1);
-    let pw = d.text_width(&page_txt) * 0.78;
-    d.text_scaled(&page_txt, [bx + half_w * 0.5 - pw * 0.5, by + bh - 12.0], INK, false, 0.78);
-    if page + 1 < total_pages {
-        d.text_scaled(">", [lay.next_btn[0] + 4.0, lay.next_btn[1] + 2.0], 0xFF7B5B36, false, 0.8);
-    }
-
-    // Right page
-    if let Some((rec, _)) = selected {
-        let rx = bx + half_w + 4.0;
-        let rw = half_w - 8.0;
-        draw_item_id_tinted(h, d, &rec.result_id, [rx + (rw - 16.0) * 0.5, by + 5.0], 16.0, None);
-
-        let lines = wrap_two_lines(&rec.label, 12);
-        let mut ty = by + 23.0;
-        for line in &lines {
-            let lw = d.text_width(line) * 0.68;
-            d.text_scaled(line, [rx + ((rw - lw) * 0.5).max(0.0), ty], INK, false, 0.68);
-            ty += 7.5;
-        }
-
-        if st.kind == KIND_POT {
-            let pct = match full_stars {
-                3 => 50,
-                2 => 25,
-                _ => 0,
-            };
-            let star_w = 5.5f32;
-            let pct_txt = format!(" +{pct}%");
-            let total_w = star_w * 3.0 + d.text_width(&pct_txt) * 0.62;
-            let mut sx = rx + ((rw - total_w) * 0.5).max(0.0);
-            for i in 0..3u8 {
-                let col = if i < full_stars { STAR_OPEN } else { STAR_SHUT };
-                d.text_scaled("★", [sx, ty], col, false, 0.62);
-                sx += star_w;
-            }
-            d.text_scaled(&pct_txt, [sx, ty], INK, false, 0.62);
-            ty += 8.5;
-        } else {
-            ty += 2.0;
-        }
-
-        let count_ing = rec.ingredients.len().min(6);
-        for (i, ing_id) in rec.ingredients.iter().take(6).enumerate() {
-            let col = i % 3;
-            let row = i / 3;
-            let row_items = if row == 0 {
-                count_ing.min(3)
-            } else {
-                count_ing.saturating_sub(3).min(3)
-            };
-            let pitch = 17.0f32;
-            let row_w = row_items as f32 * pitch;
-            let ix = rx + (rw - row_w) * 0.5 + col as f32 * pitch;
-            let iy = ty + row as f32 * 17.5;
-            let has_it = bar_items.iter().any(|e| e.id == *ing_id);
-            d.fill([ix, iy, 16.0, 16.0], 0x165A3C18);
-            draw_item_id_tinted(
-                h,
-                d,
-                ing_id,
-                [ix, iy],
-                16.0,
-                if has_it { None } else { Some(FADED_ICON) },
-            );
-            if hit([ix, iy, 16.0, 16.0], mouse) {
-                hover_tip = Some(dishes::pretty_name(ing_id));
-            }
-        }
-        if !rec.container.is_empty() {
-            draw_item_id_tinted(h, d, &rec.container, [rx + (rw - 12.0) * 0.5, by + bh - 15.0], 12.0, None);
-        }
-    }
-
-    // ── 3. Exact `PotBehavior` Diegetic Cooking Badge above the pot (stars + dish icon + progress bar!) ──
+    // ── 3. Exact `PotBehavior` Diegetic Cooking Badge TO THE RIGHT OF THE POT (stars + dish icon + progress bar + tooltip!) ──
     if st.kind == KIND_POT && (!st.preview_id.is_empty() || st.meal_count > 0) {
         let badge_w = 34.0f32;
-        let badge_h = 34.0f32;
-        let px = size[0] * 0.5 - badge_w * 0.5;
-        let py = 10.0f32;
-        d.fill([px, py, badge_w, badge_h], PLATE_COLOR);
-        // 3 live StirSkill stars across top
+        let badge_h = 36.0f32;
+        let px = (size[0] * 0.68).min(size[0] - badge_w - 22.0);
+        let py = (size[1] * 0.25).max(16.0);
+        let badge_rect = [px, py, badge_w, badge_h];
+        d.fill(badge_rect, PLATE_COLOR);
+        // 3 live StirSkill stars across top (middle star stands 1px higher, exact `PotBehavior.java:99`)
         for i in 0..3u8 {
             let lit = stars_f >= (i as f32) + 0.99;
-            let col = if lit { STAR_OPEN } else { 0x45FFF2DC };
-            d.text_scaled("★", [px + 5.0 + i as f32 * 8.5, py + 1.5], col, false, 0.72);
+            let earning = !lit && stars_f > (i as f32) + 0.25;
+            let col = if lit {
+                STAR_OPEN
+            } else if earning {
+                0x99D08A1E
+            } else {
+                0x45FFF2DC
+            };
+            let sy = if i == 1 { py + 0.5 } else { py + 1.5 };
+            d.text_scaled("★", [px + 5.0 + i as f32 * 8.5, sy], col, false, 0.72);
         }
         // Dish icon
         let show_id = if !st.meal_id.is_empty() {
@@ -1341,17 +1641,17 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         } else {
             &st.preview_id
         };
-        draw_item_id_tinted(h, d, show_id, [px + 9.0, py + 10.0], 16.0, None);
+        draw_item_id_tinted(h, d, show_id, [px + 9.0, py + 11.0], 16.0, None);
         if st.meal_count > 0 {
             let cnt = format!("x{}", st.meal_count);
-            d.text_scaled(&cnt, [px + 20.0, py + 19.0], 0xFFFFFFFF, true, 0.65);
+            d.text_scaled(&cnt, [px + 20.0, py + 20.0], 0xFFFFFFFF, true, 0.65);
             if !st.container_id.is_empty() {
-                draw_item_id_tinted(h, d, &st.container_id, [px + badge_w + 3.0, py + 11.0], 14.0, None);
+                draw_item_id_tinted(h, d, &st.container_id, [px + badge_w + 3.0, py + 12.0], 14.0, None);
             }
         }
         // Golden progress bar underneath (or unlit red dot if not heated!)
         let bar_x = px + 5.0;
-        let bar_y = py + 28.0;
+        let bar_y = py + 30.0;
         let bar_w = 24.0;
         d.fill([bar_x, bar_y, bar_w, 3.0], TRACK_COLOR);
         if st.heated {
@@ -1367,6 +1667,10 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
             }
         } else {
             d.fill([bar_x + bar_w * 0.5 - 2.0, bar_y, 4.0, 3.0], 0xAA884433);
+        }
+        if hit(badge_rect, mouse) {
+            let n = st.meal_count.max(1);
+            hover_tip = Some(format!("{n} x {}", dishes::pretty_name(show_id)));
         }
     }
 
@@ -1508,52 +1812,92 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
     let Some(st) = s.stations.get(&pos).cloned() else { return false };
     let clock = s.started_at.elapsed().as_secs_f32();
     let lay = compute_layout(s.last_size, s.bar_items.len());
-    let recipes = sorted_recipes(s.book_tab, &s.bar_items);
-    let per_page = 12usize;
-    let total_pages = recipes.len().div_ceil(per_page).max(1);
+    let recipes = filtered_recipes(s.book_tab, &s.bar_items, s.book_filter_craftable, &s.book_query);
+    let total_pages = recipes.len().div_ceil(12).max(1);
     let page = s.book_page.min(total_pages - 1);
+    let hv = compute_book_hover(&s, &st);
+    s.book_hover = hv;
 
-    // 1. Recipe book controls (always clickable)
-    if button == 0 {
-        if hit(lay.ribbon_btn, mouse) {
-            drop(s);
-            closing();
-            state().close_requested = true;
+    // 1. REAL 3D Recipe Book ray-plane interactions (open/close ribbon, 3D page flip, tabs, filter, search,
+    //    recipe pick/fill, drag-to-move, top-right corner drag-to-resize, right-click reset!)
+    if hv.on_book {
+        if hv.on_closed && button == 0 {
+            s.book_wanted = true;
             return true;
         }
-        for (i, tr) in lay.tabs.iter().enumerate() {
-            if hit(*tr, mouse) {
-                s.book_tab = i as u8;
-                s.book_page = 0;
-                s.book_selected = 0;
-                return true;
+        if hv.ribbon && button == 0 {
+            s.book_wanted = !s.book_wanted;
+            s.book_searching = false;
+            return true;
+        }
+        if hv.filter && button == 0 {
+            s.book_filter_craftable = !s.book_filter_craftable;
+            s.book_flip_from_page = s.book_page;
+            s.book_page = 0;
+            s.book_selected = 0;
+            s.book_flip_way = 1;
+            s.book_flip = 0.0;
+            return true;
+        }
+        if hv.search && button == 0 {
+            s.book_searching = !s.book_searching;
+            if !s.book_searching {
+                s.book_query.clear();
             }
-        }
-        if hit(lay.prev_btn, mouse) {
-            s.book_page = page.saturating_sub(1);
+            s.book_page = 0;
+            s.book_selected = 0;
             return true;
         }
-        if hit(lay.next_btn, mouse) {
-            s.book_page = (page + 1).min(total_pages - 1);
+        if hv.slip && button == 0 {
             return true;
         }
-        let page_len = recipes.len().saturating_sub(page * per_page).min(per_page);
-        for i in 0..page_len {
-            if hit(lay.grid[i], mouse) {
-                let idx = page * per_page + i;
-                let was_sel = idx == s.book_selected;
-                s.book_selected = idx;
-                if was_sel && let Some((rec, _)) = recipes.get(idx) {
-                    push_action(&mut s, st.kind, pos, OP_FILL_RECIPE, 0, 0, 0, 0.0, rec.result_id.clone());
-                }
-                return true;
+        if let Some(bt) = hv.board_tab && button == 0 {
+            s.book_tab = if bt == 0 { 1 } else { 2 };
+            s.book_page = 0;
+            s.book_selected = 0;
+            return true;
+        }
+        if let Some(slot) = hv.grid_slot && button == 0 {
+            let idx = page * 12 + slot;
+            let was_sel = idx == s.book_selected;
+            s.book_selected = idx;
+            if was_sel && let Some((rec, _)) = recipes.get(idx) {
+                push_action(&mut s, st.kind, pos, OP_FILL_RECIPE, 0, 0, 0, 0.0, rec.result_id.clone());
             }
+            return true;
         }
-        if hit(lay.fill_btn, mouse) {
+        if hv.foot_side != 0 && button == 0 {
+            trigger_book_flip(&mut s, hv.foot_side as i32, true);
+            return true;
+        }
+        if (hv.on_right_dish || hv.right_ing.is_some()) && button == 0 {
             if let Some((rec, _)) = recipes.get(s.book_selected.min(recipes.len().saturating_sub(1))) {
                 push_action(&mut s, st.kind, pos, OP_FILL_RECIPE, 0, 0, 0, 0.0, rec.result_id.clone());
             }
             return true;
+        }
+        if hv.on_nothing {
+            if button == 1 {
+                // Exact `RecipeBook.java::take(1)`: right-click on book margin resets position, size, distance & tilt!
+                s.book_size = 1.0;
+                s.book_off_x = 0.0;
+                s.book_off_y = 0.0;
+                s.book_dist = 1.0;
+                s.book_tilt = 0.0;
+                return true;
+            }
+            if button == 0 {
+                // Exact `RecipeBook.java::take(0)`: grab top-right corner to resize, or rest of book to drag-move in 3D!
+                s.book_hold = Some(BookHold {
+                    kind: if hv.on_corner { BookHoldKind::Resize } else { BookHoldKind::Move },
+                    start_rx: hv.world_rx,
+                    start_uy: hv.world_uy,
+                    start_off_x: s.book_off_x,
+                    start_off_y: s.book_off_y,
+                    start_size: s.book_size,
+                });
+                return true;
+            }
         }
     }
 
@@ -1653,7 +1997,12 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
                             return true;
                         }
                         // Non-tool carried item: place onto board!
+                        // Auto-free hand when placing a cuttable item onto an empty board so the translucent offered knife appears immediately (`vid_java 01:35`)!
+                        let will_cut = st.items.is_empty() && dishes::find_cut(&carried.id).is_some();
                         push_action(&mut s, KIND_BOARD, pos, OP_ADD_INV_SLOT, cslot as u16, 0, 0, 0.0, String::new());
+                        if will_cut {
+                            s.carried_slot = None;
+                        }
                         return true;
                     }
                     KIND_SKILLET => {
@@ -1714,9 +2063,10 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
                     return true;
                 }
                 KIND_SKILLET => {
+                    let is_one_sided_egg = st.items.first().is_some_and(|id| id == "minecraft:egg");
                     if st.fry_ready {
                         push_action(&mut s, KIND_SKILLET, pos, OP_TOSS_OR_TAKE, 0, 0, 0, 0.0, String::new());
-                    } else if !st.items.is_empty() {
+                    } else if !st.items.is_empty() && !is_one_sided_egg {
                         // Exact `SkilletBehavior.stroked(START)`: start handle grab; flick up or release <0.35s tosses!
                         s.skillet_pressing = true;
                         s.skillet_press_at = clock;
@@ -1729,10 +2079,11 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
                 KIND_STOVE => {
                     // Exact `StoveBehavior`: click on a specific grill piece to flip it ONCE (or take it when cooked!)
                     if let Some(spot) = stove_spot_under_cursor(&s, &st)
-                        && st.items.get(spot).is_some_and(|id| !id.is_empty())
+                        && let Some(item_id) = st.items.get(spot).filter(|id| !id.is_empty())
                     {
                         let is_ready = (st.stove_ready & (1 << spot)) != 0;
-                        if is_ready || clock - s.local_stove_flip_at[spot] >= 0.35 {
+                        let is_egg = item_id == "minecraft:egg";
+                        if is_ready || (!is_egg && clock - s.local_stove_flip_at[spot] >= 0.35) {
                             if !is_ready {
                                 s.stove_flip_age[spot] = 0.0;
                                 s.local_stove_flip_at[spot] = clock;
@@ -1741,7 +2092,8 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
                         }
                     } else if let Some(spot) = (0..6).find(|&i| st.items.get(i).is_some_and(|id| !id.is_empty())) {
                         let is_ready = (st.stove_ready & (1 << spot)) != 0;
-                        if is_ready || clock - s.local_stove_flip_at[spot] >= 0.35 {
+                        let is_egg = st.items.get(spot).is_some_and(|id| id == "minecraft:egg");
+                        if is_ready || (!is_egg && clock - s.local_stove_flip_at[spot] >= 0.35) {
                             if !is_ready {
                                 s.stove_flip_age[spot] = 0.0;
                                 s.local_stove_flip_at[spot] = clock;
@@ -1768,6 +2120,10 @@ pub(crate) fn mouse_dragged(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
     s.mouse = mouse;
     let Some(pos) = s.focused else { return true };
     let Some(st) = s.stations.get(&pos).cloned() else { return true };
+    if s.book_hold.is_some() {
+        apply_book_hold(&mut s, &st);
+        return true;
+    }
     let clock = s.started_at.elapsed().as_secs_f32();
 
     // Skillet upward handle flick -> immediate toss (`SkilletBehavior.java:788-800`)!
@@ -1806,6 +2162,7 @@ pub(crate) fn mouse_released(h: &dyn ClientHost) -> bool {
         return false;
     }
     let mut s = state();
+    s.book_hold = None;
     let clock = s.started_at.elapsed().as_secs_f32();
     if let Some(pos) = s.focused
         && let Some(st) = s.stations.get(&pos).cloned()
@@ -1844,12 +2201,70 @@ pub(crate) fn mouse_scrolled(h: &dyn ClientHost, dy: f64) -> bool {
         return false;
     }
     let mut s = state();
-    let recipes = recipes_for_tab(s.book_tab);
-    let total_pages = recipes.len().div_ceil(12).max(1);
-    if dy < 0.0 {
-        s.book_page = (s.book_page + 1).min(total_pages - 1);
-    } else {
-        s.book_page = s.book_page.saturating_sub(1);
+    if s.book_hold.is_some() {
+        // Exact `RecipeBook.java::scroll`: while holding the 3D book, scroll wheel pushes it closer/farther!
+        let notch = if dy > 0.0 { 1.0f32 } else { -1.0f32 };
+        s.book_dist = (s.book_dist - notch * 0.05).clamp(0.65, 1.45);
+        return true;
+    }
+    trigger_book_flip(&mut s, if dy < 0.0 { 1 } else { -1 }, false);
+    true
+}
+
+pub(crate) fn key_pressed(h: &dyn ClientHost, key: &str) -> bool {
+    if !active(h) {
+        return false;
+    }
+    let mut s = state();
+    let k = key.to_ascii_lowercase();
+    let k = k.strip_prefix("key.keyboard.").unwrap_or(&k);
+    if s.book_searching {
+        match k {
+            "escape" | "esc" => {
+                s.book_searching = false;
+                s.book_query.clear();
+                s.book_page = 0;
+                s.book_selected = 0;
+                return true;
+            }
+            "backspace" => {
+                s.book_query.pop();
+                s.book_page = 0;
+                s.book_selected = 0;
+                return true;
+            }
+            "enter" | "return" | "kp_enter" => {
+                s.book_searching = false;
+                return true;
+            }
+            _ => return true,
+        }
+    }
+    match k {
+        "left" | "arrowleft" | "arrow_left" | "pageup" | "page_up" | "page.up" => {
+            trigger_book_flip(&mut s, -1, false);
+            true
+        }
+        "right" | "arrowright" | "arrow_right" | "pagedown" | "page_down" | "page.down" => {
+            trigger_book_flip(&mut s, 1, false);
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn char_typed(h: &dyn ClientHost, c: char) -> bool {
+    if !active(h) {
+        return false;
+    }
+    let mut s = state();
+    if !s.book_searching {
+        return false;
+    }
+    if !c.is_control() && s.book_query.len() < 32 {
+        s.book_query.push(c);
+        s.book_page = 0;
+        s.book_selected = 0;
     }
     true
 }

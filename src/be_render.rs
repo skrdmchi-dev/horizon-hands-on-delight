@@ -9,11 +9,13 @@
 //! - `HandsOnSkilletPart`: real 3D flat sizzling food on the skillet with exact progressive searing
 //!   (`SEARED=0xFFB8875C`, `SEAR=0.7`) and full 3D airborne 180° flip arc (`FLIGHT=0.32s`, `HEIGHT=4.5px`)!
 
+use crate::book3d;
 use crate::dishes;
 use crate::station_ui;
 use mod_api::{
-    BlockEntityPart, BlockEntitySubmitEvent, BlockPart, ClientHost, Compound, FluidBoxOptions,
-    FluidStack, Identifier, ItemDisplayContext, ItemStack, ModelRef, Tag,
+    BlockEntityPart, BlockEntityRenderBoundingBoxEvent, BlockEntitySubmitEvent, BlockPart,
+    ClientHost, Compound, FluidBoxOptions, FluidStack, Identifier, ItemDisplayContext, ItemStack,
+    ModelRef, Tag,
 };
 use std::sync::Mutex;
 
@@ -84,9 +86,16 @@ impl BlockPart for HandsOnPotPart {}
 
 #[mod_api::horizon_part]
 impl BlockEntityPart for HandsOnPotPart {
+    fn block_entity_render_bounding_box(&self, _host: &dyn ClientHost, e: &mut BlockEntityRenderBoundingBoxEvent<'_>) {
+        *e.bounds = [-5.0, -3.0, -5.0, 6.0, 6.0, 6.0];
+    }
+
     fn block_entity_submit(&self, host: &dyn ClientHost, e: &mut BlockEntitySubmitEvent<'_>) {
         let state_str = host.block_state_string(e.state).unwrap_or_default();
         let facing = facing_from_state(&state_str);
+        if let Some(bsnap) = station_ui::book_render_snapshot(e.pos) {
+            book3d::draw_book(host, &mut *e.draw, facing, &bsnap);
+        }
         let snap = station_ui::pot_render_snapshot(e.pos);
         let (nbt_items, nbt_meal) = read_nbt_items(host, &e.entity.nbt);
 
@@ -208,17 +217,17 @@ impl BlockEntityPart for HandsOnPotPart {
             draw.pop();
         }
 
-        // 3. Real 3D food items floating in the broth, drifting ONLY with `turned` (`CALM_DRIFT + swirl * SWIRL_SPEED`)!
+        // 3. Real 3D food items floating cleanly ON TOP of the broth, dissolving as cook_frac -> 1.0!
         let n_items = item_stacks.len().min(6);
-        let drift_r = 2.2 / 16.0; // exact `PotBehavior.DRIFT_RADIUS = 2.2px`
+        let drift_r = 2.1 / 16.0; // exact `PotBehavior.DRIFT_RADIUS`
         for (idx, stack) in item_stacks.iter().take(6).enumerate() {
             let ang = (idx as f32) * (std::f32::consts::TAU / (n_items.max(1) as f32)) + turned + 0.6;
-            let rad = if n_items == 1 { drift_r * 0.55 } else { drift_r };
+            let rad = if n_items == 1 { drift_r * 0.45 } else { drift_r };
             let bob = (time_s * 2.4 + idx as f64 * 1.3).sin() as f32 * 0.008;
             let ix = 0.5 + ang.cos() * rad;
             let iz = 0.5 + ang.sin() * rad;
-            let iy = level_y - 0.006 + bob;
-            let sc = 0.25 * (1.0 - cook_frac * 0.20);
+            let iy = level_y + 0.012 + bob;
+            let sc = 0.28 * (1.0 - cook_frac * 0.55);
 
             draw.push();
             draw.rotate_about([0.0, 1.0, 0.0], facing_deg(facing), [0.5, 0.0, 0.5]);
@@ -240,7 +249,16 @@ impl BlockPart for HandsOnBoardPart {}
 
 #[mod_api::horizon_part]
 impl BlockEntityPart for HandsOnBoardPart {
+    fn block_entity_render_bounding_box(&self, _host: &dyn ClientHost, e: &mut BlockEntityRenderBoundingBoxEvent<'_>) {
+        *e.bounds = [-5.0, -3.0, -5.0, 6.0, 6.0, 6.0];
+    }
+
     fn block_entity_submit(&self, host: &dyn ClientHost, e: &mut BlockEntitySubmitEvent<'_>) {
+        let state_str = host.block_state_string(e.state).unwrap_or_default();
+        let facing = facing_from_state(&state_str);
+        if let Some(bsnap) = station_ui::book_render_snapshot(e.pos) {
+            book3d::draw_book(host, &mut *e.draw, facing, &bsnap);
+        }
         let Some(ks) = station_ui::board_knife_snapshot(e.pos) else {
             return;
         };
@@ -250,9 +268,6 @@ impl BlockEntityPart for HandsOnBoardPart {
         let Ok(ident) = Identifier::parse(&ks.tool_id) else { return };
         let Some(key) = host.item_key(&ident) else { return };
         let Some(tool_stack) = ItemStack::new(key, 1) else { return };
-
-        let state_str = host.block_state_string(e.state).unwrap_or_default();
-        let facing = facing_from_state(&state_str);
 
         // Exact `BoardBehavior`: knife hovers at `HOVER = 2.4px` above item top (`TOP + 1px`),
         // plunges cleanly down during `CHOP_DOWN = 0.05s`, rises back during `CHOP_UP = 0.14s`!
@@ -275,12 +290,11 @@ impl BlockEntityPart for HandsOnBoardPart {
         draw.push();
         draw.rotate_about([0.0, 1.0, 0.0], facing_deg(facing), [0.5, 0.0, 0.5]);
         draw.translate([0.5 + ks.knife_x / 16.0, ky, 0.5 + ks.knife_z / 16.0]);
-        // Exact `BoardBehavior.java:966` (`turn.rotateTo(0, -knifeAngle, 0)`) + `cutting_board.json:90` (`[20, 0, -135]`):
-        // blade runs 100% parallel along the dashed cut line!
+        // Exact collinear blade orientation: rotate about Y to match dashed cut line (`along = (cos a, sin a)`),
+        // keeping blade strictly IN-PLANE (zero sideways roll!) and pitching tip cleanly downward during plunge!
         draw.rotate_about([0.0, 1.0, 0.0], -ks.knife_angle_deg, [0.0; 3]);
-        draw.rotate_about([1.0, 0.0, 0.0], 20.0, [0.0; 3]);
-        draw.rotate_about([0.0, 0.0, 1.0], -135.0 - plunge * 18.0, [0.0; 3]);
-        draw.scale([0.52, 0.52, 0.52]);
+        draw.rotate_about([0.0, 0.0, 1.0], -126.0 - plunge * 22.0, [0.0; 3]);
+        draw.scale([0.54, 0.54, 0.54]);
         draw.item_tinted(&tool_stack, ItemDisplayContext::Fixed, None, 0, tint);
         draw.pop();
     }
@@ -295,8 +309,17 @@ impl BlockPart for HandsOnSkilletPart {}
 
 #[mod_api::horizon_part]
 impl BlockEntityPart for HandsOnSkilletPart {
+    fn block_entity_render_bounding_box(&self, _host: &dyn ClientHost, e: &mut BlockEntityRenderBoundingBoxEvent<'_>) {
+        *e.bounds = [-5.0, -3.0, -5.0, 6.0, 6.0, 6.0];
+    }
+
     fn block_entity_submit(&self, host: &dyn ClientHost, e: &mut BlockEntitySubmitEvent<'_>) {
-        // Only take over rendering when Hands-On Delight manages this skillet (`HandsOnByHand != 0`)
+        let state_str = host.block_state_string(e.state).unwrap_or_default();
+        let facing = facing_from_state(&state_str);
+        if let Some(bsnap) = station_ui::book_render_snapshot(e.pos) {
+            book3d::draw_book(host, &mut *e.draw, facing, &bsnap);
+        }
+        // Only take over food rendering when Hands-On Delight manages this skillet (`HandsOnByHand != 0`)
         let managed = matches!(e.entity.nbt.get(&"HandsOnByHand".into()), Some(Tag::Int(n)) if *n != 0)
             || matches!(e.entity.nbt.get(&"HandsOnByHand".into()), Some(Tag::Byte(b)) if *b != 0);
         if !managed {
@@ -318,9 +341,6 @@ impl BlockEntityPart for HandsOnSkilletPart {
             });
         let Some(id) = item_id else { return };
 
-        let state_str = host.block_state_string(e.state).unwrap_or_default();
-        let facing = facing_from_state(&state_str);
-
         let (fry_up, fry_ready, toss_t, strength, count, heated) = snap
             .as_ref()
             .map(|s| (s.fry_up, s.fry_ready, s.toss_age, s.toss_strength, s.count.max(1), s.heated))
@@ -338,8 +358,13 @@ impl BlockEntityPart for HandsOnSkilletPart {
             (0.0, 0.0)
         };
 
-        // Choose item visual: once top side is fully cooked (`fry_up >= 1.0`) or `fry_ready`, show cooked texture!
-        let show_id = if fry_ready || fry_up >= 0.99 {
+        // Exact `KitchenLooks.opened(egg)` + `SkilletBehavior`:
+        // - Raw egg cracks IMMEDIATELY into `farmersdelight:fried_egg`, turning from pale translucent `RAW_EGG=0xC8E6E2D8` -> opaque `0xFFFFFFFF`!
+        // - Two-sided food (steak/bacon/chicken) swaps immediately to its cooked texture once its top side is seared (`fry_up >= 0.80`) or `fry_ready`!
+        let is_egg = id == "minecraft:egg";
+        let show_id = if is_egg {
+            "farmersdelight:fried_egg"
+        } else if fry_ready || fry_up >= 0.80 {
             dishes::find_fry(&id).map(|f| f.result).unwrap_or(id.as_str())
         } else {
             id.as_str()
@@ -348,13 +373,19 @@ impl BlockEntityPart for HandsOnSkilletPart {
         let Some(key) = host.item_key(&ident) else { return };
         let Some(stack) = ItemStack::new(key, 1) else { return };
 
-        // Exact `SkilletBehavior` searing tint (`SEARED = 0xFFB8875C`, `SEAR = 0.7`) while raw side browns!
-        let tint = if fry_ready || fry_up >= 0.99 {
+        // Exact `KitchenLooks.fryingTint`: translucent raw egg -> solid white, or rich golden-brown sear (`0xFFA87042`) on meats!
+        let lerp_ch = |a: u32, b: u32, f: f32| ((a as f32 + (b as f32 - a as f32) * f).round().clamp(0.0, 255.0)) as u32;
+        let tint = if is_egg {
+            let f = if fry_ready { 1.0 } else { fry_up.clamp(0.0, 1.0) };
+            (lerp_ch(0xC8, 0xFF, f) << 24)
+                | (lerp_ch(0xE6, 0xFF, f) << 16)
+                | (lerp_ch(0xE2, 0xFF, f) << 8)
+                | lerp_ch(0xD8, 0xFF, f)
+        } else if fry_ready || fry_up >= 0.80 {
             0xFFFF_FFFF
         } else {
-            let f = (fry_up * 0.7).clamp(0.0, 0.7);
-            let lerp = |a: u32, b: u32| ((a as f32 + (b as f32 - a as f32) * f).round().clamp(0.0, 255.0)) as u32;
-            0xFF00_0000 | (lerp(0xFF, 0xB8) << 16) | (lerp(0xFF, 0x87) << 8) | lerp(0xFF, 0x5C)
+            let f = (fry_up * 0.85).clamp(0.0, 0.85);
+            0xFF00_0000 | (lerp_ch(0xFF, 0xA8, f) << 16) | (lerp_ch(0xFF, 0x70, f) << 8) | lerp_ch(0xFF, 0x42, f)
         };
 
         // Subtle ready swell (`READY_SWELL = 0.05`, `READY_BEAT = 1.3s`) when done & waiting in pan!
@@ -432,7 +463,16 @@ pub(crate) const STOVE_SPOT_PX: [[f32; 2]; 6] = [
 
 #[mod_api::horizon_part]
 impl BlockEntityPart for HandsOnStovePart {
+    fn block_entity_render_bounding_box(&self, _host: &dyn ClientHost, e: &mut BlockEntityRenderBoundingBoxEvent<'_>) {
+        *e.bounds = [-5.0, -3.0, -5.0, 6.0, 6.0, 6.0];
+    }
+
     fn block_entity_submit(&self, host: &dyn ClientHost, e: &mut BlockEntitySubmitEvent<'_>) {
+        let state_str = host.block_state_string(e.state).unwrap_or_default();
+        let facing = facing_from_state(&state_str);
+        if let Some(bsnap) = station_ui::book_render_snapshot(e.pos) {
+            book3d::draw_book(host, &mut *e.draw, facing, &bsnap);
+        }
         let by_hand_mask = match e.entity.nbt.get(&"HandsOnStoveMask".into()) {
             Some(Tag::Int(m)) => *m as u32,
             Some(Tag::Byte(m)) => *m as u32,
@@ -441,8 +481,6 @@ impl BlockEntityPart for HandsOnStovePart {
         if by_hand_mask == 0 {
             return;
         }
-        let state_str = host.block_state_string(e.state).unwrap_or_default();
-        let facing = facing_from_state(&state_str);
         let snap = station_ui::stove_render_snapshot(e.pos);
         let time_s = (e.draw.animation_time() / 20.0) as f32;
 
@@ -473,7 +511,10 @@ impl BlockEntityPart for HandsOnStovePart {
                 .map(|s| (s.up[i], s.ready[i], s.flip_age[i]))
                 .unwrap_or((0.0, false, -1.0));
 
-            let show_id = if ready || up >= 0.99 {
+            let is_egg = id == "minecraft:egg";
+            let show_id = if is_egg {
+                "farmersdelight:fried_egg"
+            } else if ready || up >= 0.80 {
                 dishes::find_fry(&id).map(|f| f.result).unwrap_or(id.as_str())
             } else {
                 id.as_str()
@@ -491,12 +532,18 @@ impl BlockEntityPart for HandsOnStovePart {
                 (0.0, 0.0)
             };
 
-            let tint = if ready || up >= 0.99 {
+            let lerp_ch = |a: u32, b: u32, f: f32| ((a as f32 + (b as f32 - a as f32) * f).round().clamp(0.0, 255.0)) as u32;
+            let tint = if is_egg {
+                let f = if ready { 1.0 } else { up.clamp(0.0, 1.0) };
+                (lerp_ch(0xC8, 0xFF, f) << 24)
+                    | (lerp_ch(0xE6, 0xFF, f) << 16)
+                    | (lerp_ch(0xE2, 0xFF, f) << 8)
+                    | lerp_ch(0xD8, 0xFF, f)
+            } else if ready || up >= 0.80 {
                 0xFFFF_FFFF
             } else {
-                let f = (up * 0.7).clamp(0.0, 0.7);
-                let lerp = |a: u32, b: u32| ((a as f32 + (b as f32 - a as f32) * f).round().clamp(0.0, 255.0)) as u32;
-                0xFF00_0000 | (lerp(0xFF, 0xB8) << 16) | (lerp(0xFF, 0x87) << 8) | lerp(0xFF, 0x5C)
+                let f = (up * 0.85).clamp(0.0, 0.85);
+                0xFF00_0000 | (lerp_ch(0xFF, 0xA8, f) << 16) | (lerp_ch(0xFF, 0x70, f) << 8) | lerp_ch(0xFF, 0x42, f)
             };
 
             let swell = if ready {
