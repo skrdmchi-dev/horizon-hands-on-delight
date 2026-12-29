@@ -1,8 +1,7 @@
-//! Subtle 3D world overlays for Hands-On Delight (`Hooks::submit_custom_geometry`).
-//! All real 3D geometry (sunken animated broth, Pocky's 3D ladle, 3D swirling food items,
-//! 3D flat skillet items, 3D stacked sandwiches, and 3D chopping knife) is drawn natively via
-//! `BlockEntityPart::block_entity_submit` — this file ONLY draws crisp thin glowing slice guide
-//! lines across a cuttable item on the cutting board!
+//! Exact `BoardBehavior.drawMarks` dashed white cut-line renderer (`Hooks::submit_custom_geometry`).
+//! Draws ONE active dashed white line (`DASH=0.6px`, `DASH_GAP=0.45px`, `MARK_WIDTH=0.16px`,
+//! `MARK_COLOR=0xA0FFFFFF`) across the cuttable item on the focused Cutting Board — snapping bright
+//! when the player's knife is aligned over the mark!
 
 use crate::net::{KIND_BOARD, StationSync};
 use mod_api::{WorldDepth, WorldDrawContext, WorldQuad};
@@ -11,59 +10,88 @@ pub(crate) fn draw_stations(
     draw: &mut dyn WorldDrawContext,
     camera: [f64; 3],
     stations: &[StationSync],
-    time_s: f64,
+    focused_pos: Option<[i32; 3]>,
+    over_mark: bool,
 ) {
+    let Some(fpos) = focused_pos else { return };
     if stations.is_empty() || !camera[0].is_finite() {
         return;
     }
+    let Some(st) = stations
+        .iter()
+        .find(|s| [s.x, s.y, s.z] == fpos && s.kind == KIND_BOARD && s.chop_total > 0)
+    else {
+        return;
+    };
+    let next = st.chop_done as usize;
+    if next >= st.chop_total as usize {
+        return;
+    }
+
     let usage = draw.usage();
     let room = usage.quad_capacity.saturating_sub(usage.quads) as usize;
     if room < 16 {
         return;
     }
-    let mut out = Vec::with_capacity(room.min(128));
-    for st in stations {
-        if st.kind != KIND_BOARD || st.chop_total == 0 {
-            continue;
-        }
-        let dx = st.x as f64 + 0.5 - camera[0];
-        let dy = st.y as f64 + 0.5 - camera[1];
-        let dz = st.z as f64 + 0.5 - camera[2];
-        if dx * dx + dy * dy + dz * dz > 24.0 * 24.0 {
-            continue;
-        }
-        let bx = st.x as f64;
-        let by = st.y as f64 + 1.85 / 16.0;
-        let bz = st.z as f64;
-        let total = st.chop_total as usize;
-        for i in 0..total {
-            if out.len() >= room {
-                break;
-            }
-            let frac = 0.28 + 0.44 * (i as f64 / (total.saturating_sub(1).max(1) as f64));
-            let done = (i as u8) < st.chop_done;
-            let pulse = 0.5 + 0.5 * (time_s * 6.0).sin();
-            let col = if done {
-                0x8864E064
-            } else if i as u8 == st.chop_done {
-                let a = (175.0 + 70.0 * pulse) as u32;
-                (a << 24) | 0xFFF3C8
-            } else {
-                0x66FFF0D0
-            };
-            let z_line = bz + frac;
-            let hw = 0.0055;
-            out.push(WorldQuad::new(
-                [
-                    [bx + 0.26, by, z_line - hw],
-                    [bx + 0.26, by, z_line + hw],
-                    [bx + 0.74, by, z_line + hw],
-                    [bx + 0.74, by, z_line - hw],
-                ],
-                col,
-                WorldDepth::Tested,
-            ));
-        }
+
+    // Exact spot & lean from server (`BoardLogic.restart`)
+    let spot = st
+        .mark_spots
+        .get(next)
+        .map(|&v| v as f64 / 1000.0)
+        .unwrap_or_else(|| (next as f64 + 1.0) / (st.chop_total as f64 + 1.0));
+    let angle_rad = st
+        .mark_angles
+        .get(next)
+        .map(|&v| (v as f64 / 10.0).to_radians())
+        .unwrap_or(0.0);
+
+    // Local coordinates in blocks relative to board center (0.5, 0.5), rotated by block facing
+    let item_size = 10.0 / 16.0;
+    let local_z = (spot - 0.5) * item_size;
+    let half_span = item_size * 0.44;
+    let dash = 0.60 / 16.0;
+    let gap = 0.45 / 16.0;
+    let hw = (0.16 / 16.0) * if over_mark { 1.35 } else { 1.0 };
+
+    let along_x = angle_rad.cos();
+    let along_z = angle_rad.sin();
+    let norm_x = -along_z;
+    let norm_z = along_x;
+
+    let rot = match st.facing {
+        1 => -std::f64::consts::FRAC_PI_2,
+        2 => std::f64::consts::PI,
+        3 => std::f64::consts::FRAC_PI_2,
+        _ => 0.0,
+    };
+    let (cr, sr) = (rot.cos(), rot.sin());
+    let to_world = |lx: f64, lz: f64| -> [f64; 3] {
+        let wx = lx * cr + lz * sr;
+        let wz = -lx * sr + lz * cr;
+        [st.x as f64 + 0.5 + wx, st.y as f64 + 1.85 / 16.0, st.z as f64 + 0.5 + wz]
+    };
+
+    let col = if over_mark { 0xE8FFFFFF } else { 0xA0FFFFFF };
+    let mut out = Vec::with_capacity(16);
+    let mut t = -half_span;
+    while t < half_span && out.len() < room {
+        let t1 = (t + dash).min(half_span);
+        let ax = along_x * t;
+        let az = local_z + along_z * t;
+        let bx = along_x * t1;
+        let bz = local_z + along_z * t1;
+        out.push(WorldQuad::new(
+            [
+                to_world(ax - norm_x * hw, az - norm_z * hw),
+                to_world(ax + norm_x * hw, az + norm_z * hw),
+                to_world(bx + norm_x * hw, bz + norm_z * hw),
+                to_world(bx - norm_x * hw, bz - norm_z * hw),
+            ],
+            col,
+            WorldDepth::Tested,
+        ));
+        t += dash + gap;
     }
     if !out.is_empty() {
         let _ = draw.quads(&out);

@@ -464,7 +464,7 @@ pub(crate) fn is_container(id: &str) -> bool {
 /// Whether an item can be used at the given station (for the compact filtered bottom hotbar!).
 pub(crate) fn usable_at_station(kind: u8, id: &str) -> bool {
     match kind {
-        0 => {
+        crate::net::KIND_POT => {
             // Cooking Pot: any pot recipe ingredient, container (bowl/bottle), or farmersdelight food
             if is_container(id) {
                 return true;
@@ -483,7 +483,7 @@ pub(crate) fn usable_at_station(kind: u8, id: &str) -> bool {
                     | "minecraft:rotten_flesh" | "minecraft:rabbit" | "minecraft:honey_bottle"
             ) || id.starts_with("farmersdelight:")
         }
-        1 => {
+        crate::net::KIND_BOARD => {
             // Cutting Board: knives, axes, cuttable inputs, or dish base/additions
             if is_knife(id) || is_axe(id) {
                 return true;
@@ -493,7 +493,7 @@ pub(crate) fn usable_at_station(kind: u8, id: &str) -> bool {
             }
             DISHES.iter().any(|d| d.base == id || d.additions.iter().any(|alts| alts.contains(&id)))
         }
-        2 | 3 => {
+        crate::net::KIND_SKILLET | crate::net::KIND_STOVE => {
             // Skillet / Stove: fryable raw foods
             FRY_RECIPES.iter().any(|r| r.input == id)
         }
@@ -544,11 +544,11 @@ pub(crate) fn blend_broth_color(items: &[String], meal_id: &str, cook_frac: f32)
     let fr = (r / n) as f32;
     let fg = (g / n) as f32;
     let fb = (b / n) as f32;
-    // Start 35% tinted in water, deepen to 100% rich stew as cook_frac -> 1.0
-    let t = (0.35 + 0.65 * cook_frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    let wr = 0x3Fu32 as f32;
-    let wg = 0x76u32 as f32;
-    let wb = 0xE4u32 as f32;
+    // Start warm broth-tinted in water, deepen to 100% rich stew as cook_frac -> 1.0 (avoid muddy purple on reds!)
+    let t = (0.55 + 0.45 * cook_frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let wr = 0x8Eu32 as f32;
+    let wg = 0x7Eu32 as f32;
+    let wb = 0x68u32 as f32;
     let out_r = (wr + (fr - wr) * t).round().clamp(0.0, 255.0) as u32;
     let out_g = (wg + (fg - wg) * t).round().clamp(0.0, 255.0) as u32;
     let out_b = (wb + (fb - wb) * t).round().clamp(0.0, 255.0) as u32;
