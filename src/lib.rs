@@ -11,8 +11,29 @@ use mod_api::{
     PlayerRef, Registrar, RegistrationContext, RightClickBlockEvent, ServerHost, SoundSource, Tag,
     Text,
 };
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+static LAST_MAIN_HANDLED: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
+
+fn mark_main_handled(player_id: u64) {
+    let mut map = LAST_MAIN_HANDLED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(player_id, Instant::now());
+}
+
+fn recently_handled_main(player_id: u64) -> bool {
+    let map = LAST_MAIN_HANDLED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(&player_id)
+        .is_some_and(|t| t.elapsed().as_millis() < 200)
+}
 
 fn rand_f64() -> f64 {
     static SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
@@ -473,13 +494,10 @@ impl Hooks for HandsOnDelight {
             return Flow::Continue;
         };
         let click = *event.click;
-        // Only handle MainHand so OffHand never double-triggers!
-        if click.hand != Hand::Main {
-            return Flow::Continue;
-        }
         let Some(player) = host.player(click.player) else {
             return Flow::Continue;
         };
+        let pid = player.entity().id() as u64;
         let Some(level) = player.entity().level(&*host) else {
             return Flow::Continue;
         };
@@ -490,6 +508,15 @@ impl Hooks for HandsOnDelight {
         if !matches!(id, POT_ID | BOARD_ID | SKILLET_ID | STOVE_ID) {
             return Flow::Continue;
         }
+        // Prevent the client's automatic OffHand follow-up packet from opening the pot GUI or
+        // popping items back off the cutting board right after MainHand handled the click!
+        if click.hand != Hand::Main {
+            if recently_handled_main(pid) || (id == POT_ID && click.stack.is_none()) {
+                *event.cancellation_result = InteractionResult::Consume;
+                return Flow::Cancel;
+            }
+            return Flow::Continue;
+        }
         let Some(be) = host.block_entity(level, click.pos) else {
             return Flow::Continue;
         };
@@ -498,6 +525,7 @@ impl Hooks for HandsOnDelight {
             if id == POT_ID {
                 ensure_slots(host, be, 8);
                 let _ = player.open_menu(host, be);
+                mark_main_handled(pid);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -511,6 +539,7 @@ impl Hooks for HandsOnDelight {
             _ => None,
         };
         if let Some(res) = handled {
+            mark_main_handled(pid);
             *event.cancellation_result = res;
             return Flow::Cancel;
         }
