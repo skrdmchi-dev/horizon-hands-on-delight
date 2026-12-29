@@ -54,7 +54,7 @@ const CALM_DRIFT: f32 = 0.05;
 
 /// Exact `BoardBehavior.java` cutting constants
 const BOARD_ITEM_SIZE: f32 = 10.0;
-const BOARD_SNAP: f32 = 1.4; // pixels snap distance to active dashed mark
+const BOARD_SNAP: f32 = 2.0; // pixels snap distance to active dashed mark
 const BOARD_REACH: f32 = 4.2;
 
 /// Exact `SkilletBehavior.java` toss constants
@@ -185,9 +185,11 @@ struct ClientState {
     toss_age: f32, // < 0.0 when idle
     toss_strength: f32,
     last_toss_seq: u16,
+    local_toss_at: f32,
     /// Exact `StoveBehavior` per-spot flip animation state (6 cast-iron grill spots)
     stove_flip_age: [f32; 6],
     last_stove_toss_seq: [u16; 6],
+    local_stove_flip_at: [f32; 6],
     /// Exact Diegesis `+N` fly-to-inventory arrival animations
     rewards: Vec<RewardAnim>,
     last_reward_seq: u16,
@@ -250,8 +252,10 @@ impl Default for ClientState {
             toss_age: -1.0,
             toss_strength: 0.4,
             last_toss_seq: 0,
+            local_toss_at: -10.0,
             stove_flip_age: [-1.0; 6],
             last_stove_toss_seq: [0; 6],
+            local_stove_flip_at: [-10.0; 6],
             rewards: Vec::new(),
             last_reward_seq: 0,
             started_at: now,
@@ -377,19 +381,22 @@ pub(crate) fn on_sync(mut sync: StationSync) {
             sync.bar_counts = prev.bar_counts.clone();
         }
     }
-    if s.focused == Some(pos) && kind == KIND_SKILLET && sync.toss_seq != s.last_toss_seq {
+    let clock = s.started_at.elapsed().as_secs_f32();
+    if s.focused == Some(pos) && !open && kind == KIND_SKILLET && sync.toss_seq != s.last_toss_seq {
         s.last_toss_seq = sync.toss_seq;
-        if s.toss_age < 0.0 {
+        // Exact `SkilletBehavior`: never replay our own local toss when the server echo arrives!
+        if s.toss_age < 0.0 && clock - s.local_toss_at >= 0.65 {
             s.toss_age = 0.0;
             s.toss_strength = 0.4;
         }
     }
-    if s.focused == Some(pos) && kind == KIND_STOVE {
+    if s.focused == Some(pos) && !open && kind == KIND_STOVE {
         for i in 0..6 {
             let seq = sync.stove_toss_seq.get(i).copied().unwrap_or(0);
             if seq != s.last_stove_toss_seq[i] {
                 s.last_stove_toss_seq[i] = seq;
-                if s.stove_flip_age[i] < 0.0 {
+                // Exact `StoveBehavior`: never replay our own local flip on server echo!
+                if s.stove_flip_age[i] < 0.0 && clock - s.local_stove_flip_at[i] >= 0.65 {
                     s.stove_flip_age[i] = 0.0;
                 }
             }
@@ -410,6 +417,11 @@ pub(crate) fn on_sync(mut sync: StationSync) {
         }
     }
     let open_reward_seq = sync.reward_seq;
+    let open_toss_seq = sync.toss_seq;
+    let mut open_stove_seq = [0u16; 6];
+    for i in 0..6 {
+        open_stove_seq[i] = sync.stove_toss_seq.get(i).copied().unwrap_or(0);
+    }
     s.stations.insert(pos, sync);
     if open {
         s.pending_open = Some(pos);
@@ -422,7 +434,11 @@ pub(crate) fn on_sync(mut sync: StationSync) {
         s.swirl = 0.0;
         s.chop_age = -1.0;
         s.toss_age = -1.0;
+        s.last_toss_seq = open_toss_seq;
+        s.local_toss_at = -10.0;
         s.stove_flip_age = [-1.0; 6];
+        s.last_stove_toss_seq = open_stove_seq;
+        s.local_stove_flip_at = [-10.0; 6];
         s.rewards.clear();
         s.last_reward_seq = open_reward_seq;
         s.book_tab = match kind {
@@ -657,10 +673,10 @@ fn step_frame_physics(s: &mut ClientState) {
         }
         s.knife_over_mark = false;
         if let Some((tid, offered)) = active_tool {
-            let plane_y = st.y as f64 + 1.85 / 16.0;
+            let plane_y = st.y as f64 + 2.35 / 16.0;
             if let Some([lx, lz]) = cursor_on_station_plane(s, &st, plane_y)
-                && lx.abs() < BOARD_ITEM_SIZE * 0.5 + 1.5
-                && lz.abs() < BOARD_ITEM_SIZE * 0.5 + 1.5
+                && lx.abs() < BOARD_ITEM_SIZE * 0.5 + 1.8
+                && lz.abs() < BOARD_ITEM_SIZE * 0.5 + 1.8
             {
                 let mut wx = lx.clamp(-BOARD_REACH, BOARD_REACH);
                 let mut wz = lz.clamp(-BOARD_REACH, BOARD_REACH);
@@ -670,12 +686,13 @@ fn step_frame_physics(s: &mut ClientState) {
                     .get(next)
                     .map(|&v| v as f32 / 1000.0)
                     .unwrap_or_else(|| (next as f32 + 1.0) / (st.chop_total as f32 + 1.0));
-                let ang_deg = st.mark_angles.get(next).map(|&v| v as f32 / 10.0).unwrap_or(0.0);
+                let ang_deg = st.mark_angles.get(next).map(|&v| v as f32 / 10.0).unwrap_or(90.0);
                 let ang = ang_deg.to_radians();
-                let mark_z = (spot - 0.5) * BOARD_ITEM_SIZE;
+                let mark_x = (spot - 0.5) * BOARD_ITEM_SIZE;
+                let mark_z = 0.0f32;
                 let norm_x = -ang.sin();
                 let norm_z = ang.cos();
-                let dist = wx * norm_x + (wz - mark_z) * norm_z;
+                let dist = (wx - mark_x) * norm_x + (wz - mark_z) * norm_z;
                 if dist.abs() < BOARD_SNAP {
                     s.knife_over_mark = true;
                     wx -= norm_x * dist;
@@ -1328,6 +1345,9 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         if st.meal_count > 0 {
             let cnt = format!("x{}", st.meal_count);
             d.text_scaled(&cnt, [px + 20.0, py + 19.0], 0xFFFFFFFF, true, 0.65);
+            if !st.container_id.is_empty() {
+                draw_item_id_tinted(h, d, &st.container_id, [px + badge_w + 3.0, py + 11.0], 14.0, None);
+            }
         }
         // Golden progress bar underneath (or unlit red dot if not heated!)
         let bar_x = px + 5.0;
@@ -1652,7 +1672,9 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
             // Empty hand left-click on station!
             match st.kind {
                 KIND_POT => {
-                    if st.meal_count > 0 && !s.held_by_click {
+                    if st.meal_count > 0 {
+                        s.stroking = false;
+                        s.held_by_click = false;
                         push_action(&mut s, KIND_POT, pos, OP_SCOOP_MEAL, u16::MAX, 0, 0, 0.0, String::new());
                     } else {
                         // Exact `PotBehavior.onEvent(Stroke.START)`: GRAB THE WOODEN LADLE!
@@ -1705,19 +1727,27 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
                     return true;
                 }
                 KIND_STOVE => {
-                    // Exact `StoveBehavior`: click on a specific grill piece to flip it (or take it when cooked!)
+                    // Exact `StoveBehavior`: click on a specific grill piece to flip it ONCE (or take it when cooked!)
                     if let Some(spot) = stove_spot_under_cursor(&s, &st)
                         && st.items.get(spot).is_some_and(|id| !id.is_empty())
                     {
-                        if (st.stove_ready & (1 << spot)) == 0 && s.stove_flip_age[spot] < 0.0 {
-                            s.stove_flip_age[spot] = 0.0;
+                        let is_ready = (st.stove_ready & (1 << spot)) != 0;
+                        if is_ready || clock - s.local_stove_flip_at[spot] >= 0.35 {
+                            if !is_ready {
+                                s.stove_flip_age[spot] = 0.0;
+                                s.local_stove_flip_at[spot] = clock;
+                            }
+                            push_action(&mut s, KIND_STOVE, pos, OP_TOSS_OR_TAKE, spot as u16, 0, 0, 0.0, String::new());
                         }
-                        push_action(&mut s, KIND_STOVE, pos, OP_TOSS_OR_TAKE, spot as u16, 0, 0, 0.0, String::new());
                     } else if let Some(spot) = (0..6).find(|&i| st.items.get(i).is_some_and(|id| !id.is_empty())) {
-                        if (st.stove_ready & (1 << spot)) == 0 && s.stove_flip_age[spot] < 0.0 {
-                            s.stove_flip_age[spot] = 0.0;
+                        let is_ready = (st.stove_ready & (1 << spot)) != 0;
+                        if is_ready || clock - s.local_stove_flip_at[spot] >= 0.35 {
+                            if !is_ready {
+                                s.stove_flip_age[spot] = 0.0;
+                                s.local_stove_flip_at[spot] = clock;
+                            }
+                            push_action(&mut s, KIND_STOVE, pos, OP_TOSS_OR_TAKE, spot as u16, 0, 0, 0.0, String::new());
                         }
-                        push_action(&mut s, KIND_STOVE, pos, OP_TOSS_OR_TAKE, spot as u16, 0, 0, 0.0, String::new());
                     }
                     return true;
                 }
@@ -1741,18 +1771,19 @@ pub(crate) fn mouse_dragged(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
     let clock = s.started_at.elapsed().as_secs_f32();
 
     // Skillet upward handle flick -> immediate toss (`SkilletBehavior.java:788-800`)!
-    if (st.kind == KIND_SKILLET || st.kind == KIND_STOVE) && s.skillet_pressing && !s.skillet_tossed_press {
+    if st.kind == KIND_SKILLET && s.skillet_pressing && !s.skillet_tossed_press {
         let dt = (clock - s.skillet_last_move).max(1e-4);
         // Screen Y decreases upward -> upward speed = (last_y - cur_y) / dt
         let up_speed = (s.skillet_last_y - mouse[1]) / dt;
-        if up_speed > SKILLET_FLICK && s.toss_age < 0.0 {
+        if up_speed > SKILLET_FLICK && s.toss_age < 0.0 && clock - s.local_toss_at >= 0.45 {
             let strength = ((up_speed - SKILLET_FLICK) / 220.0).clamp(0.25, 1.0);
             s.skillet_tossed_press = true;
             s.toss_age = 0.0;
             s.toss_strength = strength;
+            s.local_toss_at = clock;
             push_action(
                 &mut s,
-                st.kind,
+                KIND_SKILLET,
                 pos,
                 OP_TOSS_OR_TAKE,
                 0,
@@ -1790,13 +1821,18 @@ pub(crate) fn mouse_released(h: &dyn ClientHost) -> bool {
                 s.held_by_click = true;
             }
         }
-        // Exact `SkilletBehavior.stroked(END)`: quick click (<0.35s) tosses with strength 0.4!
-        if (st.kind == KIND_SKILLET || st.kind == KIND_STOVE) && s.skillet_pressing {
+        // Exact `SkilletBehavior.stroked(END)`: quick click (<0.35s) tosses ONCE with strength 0.4!
+        if st.kind == KIND_SKILLET && s.skillet_pressing {
             s.skillet_pressing = false;
-            if !s.skillet_tossed_press && clock - s.skillet_press_at < SKILLET_CLICK && s.toss_age < 0.0 {
+            if !s.skillet_tossed_press
+                && clock - s.skillet_press_at < SKILLET_CLICK
+                && s.toss_age < 0.0
+                && clock - s.local_toss_at >= 0.45
+            {
                 s.toss_age = 0.0;
                 s.toss_strength = 0.4;
-                push_action(&mut s, st.kind, pos, OP_TOSS_OR_TAKE, 0, 400, 0, 0.0, String::new());
+                s.local_toss_at = clock;
+                push_action(&mut s, KIND_SKILLET, pos, OP_TOSS_OR_TAKE, 0, 400, 0, 0.0, String::new());
             }
         }
     }

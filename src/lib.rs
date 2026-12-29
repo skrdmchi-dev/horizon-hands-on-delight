@@ -294,8 +294,40 @@ fn read_pot_meal(host: &dyn Host, data: &Compound) -> Option<ItemStack> {
 fn read_pot_container(host: &dyn Host, data: &Compound, meal: Option<&ItemStack>) -> Option<ItemStack> {
     match data.get(&POT_CONTAINER.into()) {
         Some(Tag::Compound(c)) if !c.is_empty() => ItemStack::from_nbt(host, c),
-        _ => meal.and_then(|m| host.item_crafting_remainder(m)),
+        _ => meal.and_then(|m| {
+            host.item_crafting_remainder(m)
+                .filter(|s| s.count() > 0)
+                .or_else(|| {
+                    let mid = m.item().id(host);
+                    let cid = dishes::POT_RECIPES
+                        .iter()
+                        .find(|r| r.result == mid.as_str() && !r.container.is_empty())
+                        .map(|r| r.container)?;
+                    stack_from_id(host, cid, 1)
+                })
+        }),
     }
+}
+
+fn find_campfire_result(host: &dyn Host, level: LevelRef, stack: &ItemStack) -> Option<(ItemStack, i32)> {
+    const KIND: &str = "minecraft:campfire_cooking";
+    if let Some(one) = ItemStack::new(stack.item(), 1)
+        && let Ok(ident) = Identifier::parse(KIND)
+        && let Ok(Some(found)) = level.recipe_for(host, &ident, &mod_api::RecipeInput::Single(one))
+    {
+        let rid = found.recipe.to_string();
+        let orig = host
+            .recipes_of_type(KIND)
+            .iter()
+            .find(|r| r.id == rid)
+            .and_then(|r| r.cooking_time)
+            .unwrap_or(600) as i32;
+        return Some((found.output, orig.max(100)));
+    }
+    let id = stack.item().id(host);
+    let fry = dishes::find_fry(id.as_str())?;
+    let out = stack_from_id(host, fry.result, 1)?;
+    Some((out, 600))
 }
 
 fn is_heated(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3], kind: u8) -> bool {
@@ -305,21 +337,41 @@ fn is_heated(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3], kind: u8) ->
             .and_then(|b| host.block_state_string(b))
             .is_some_and(|s| s.contains("lit=true"));
     }
-    let below = [pos[0], pos[1] - 1, pos[2]];
-    let Some(bs) = level.block_state(host, below).and_then(|b| host.block_state_string(b)) else {
-        return false;
+    let is_lit = |b: mod_api::BlockState| {
+        host.block_state_string(b)
+            .is_some_and(|s| !s.contains("lit=false"))
     };
-    let id = block_id(&bs);
-    if id == STOVE_ID || id.contains("campfire") || id.contains("furnace") {
-        return bs.contains("lit=true");
+    let is_heat_block = |b: mod_api::BlockState| {
+        if host.block_in_tag(b.block(), "farmersdelight:heat_sources") == Some(true) {
+            return is_lit(b);
+        }
+        let Some(bs) = host.block_state_string(b) else { return false };
+        let id = block_id(&bs);
+        if id == STOVE_ID || id.contains("campfire") || id.contains("furnace") {
+            return bs.contains("lit=true");
+        }
+        id.contains("fire") || id.contains("lava") || id.contains("magma") || id.contains("blaze_burner")
+    };
+    let below = [pos[0], pos[1] - 1, pos[2]];
+    let Some(b1) = level.block_state(host, below) else { return false };
+    if is_heat_block(b1) {
+        return true;
     }
-    id.contains("fire") || id.contains("lava") || id.contains("magma") || id.contains("blaze_burner")
+    if host.block_in_tag(b1.block(), "farmersdelight:heat_conductors") == Some(true) {
+        let below2 = [pos[0], pos[1] - 2, pos[2]];
+        if let Some(b2) = level.block_state(host, below2) {
+            return is_heat_block(b2);
+        }
+    }
+    false
 }
 
-/// Exact `BoardLogic.restart()` cut mark generation (`SPOT_FROM=0.20..SPOT_TO=0.80`, `SPOT_JITTER=0.20`).
+/// Exact `BoardLogic.restart()` cut mark generation (`SPOT_FROM=0.22..SPOT_TO=0.78`, `SPOT_JITTER=0.18`).
+/// Spots step left-to-right across the item while cut lines run front-to-back (~90 deg +/- 8 deg),
+/// slicing cleanly perpendicular across meats, fish, pies, loaves, and kelp rolls!
 fn generate_cut_marks(chops: u8, seed: u64) -> (Vec<i16>, Vec<i16>) {
     let count = chops.max(1) as usize;
-    let room = (0.80f32 - 0.20f32) / count as f32;
+    let room = (0.78f32 - 0.22f32) / count as f32;
     let mut spots = Vec::with_capacity(count);
     let mut angles = Vec::with_capacity(count);
     let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
@@ -330,10 +382,10 @@ fn generate_cut_marks(chops: u8, seed: u64) -> (Vec<i16>, Vec<i16>) {
         ((rng & 0xFFFF) as f32) / 65535.0
     };
     for i in 0..count {
-        let base = 0.20 + room * (i as f32 + 0.5);
-        let jitter = (next_f() * 2.0 - 1.0) * room * 0.20;
-        let spot = (base + jitter).clamp(0.18, 0.82);
-        let angle_deg = (next_f() * 2.0 - 1.0) * 10.0; // slight natural skew
+        let base = 0.22 + room * (i as f32 + 0.5);
+        let jitter = (next_f() * 2.0 - 1.0) * room * 0.18;
+        let spot = (base + jitter).clamp(0.20, 0.80);
+        let angle_deg = 90.0 + (next_f() * 2.0 - 1.0) * 8.0; // across the food (front-to-back +/- 8 deg)
         spots.push((spot * 1000.0).round() as i16);
         angles.push((angle_deg * 10.0).round() as i16);
     }
@@ -486,6 +538,11 @@ fn build_sync(
                 if let Some(cont) = read_pot_container(host, &tag, Some(&m)) {
                     container_id = cont.item().id(host).as_str().to_owned();
                 }
+            } else if let Some(out) = get_slot(host, be, 7) {
+                // Container-free meals (e.g. dumplings, cabbage rolls) or already-bowled meals in OUTPUT slot 7!
+                meal_id = out.item().id(host).as_str().to_owned();
+                meal_count = out.count().min(64) as u8;
+                container_id.clear();
             }
             if let Some(prev) = match_pot_preview(&items) {
                 preview_id = prev.result.to_owned();
@@ -759,7 +816,9 @@ fn handle_pot_action(
                     pot_items.push(st.item().id(&*host).as_str().to_owned());
                 }
             }
-            let cooking_now = heated && match_pot_preview(&pot_items).is_some();
+            let pot_data = be.data(&*host).unwrap_or_default();
+            let cooking_now = heated
+                && (read_int(&pot_data, "CookTimeTotal") > 0 || match_pot_preview(&pot_items).is_some());
 
             let (snap, play_stir_sfx, leveled_star) = {
                 let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -808,58 +867,78 @@ fn handle_pot_action(
         }
         OP_SCOOP_MEAL => {
             let data = be.data(&*host).unwrap_or_default();
-            let Some(mut meal) = read_pot_meal(&*host, &data) else { return };
-            let needed = read_pot_container(&*host, &data, Some(&meal))
-                .map(|c| c.item().id(&*host).as_str().to_owned())
-                .unwrap_or_default();
             let scoop_all = act.x_norm != 0;
-            let mut scooped = 0u32;
-            loop {
-                if meal.count() == 0 {
-                    break;
-                }
-                if !needed.is_empty() {
-                    let consumed = if act.arg != u16::MAX {
-                        take_from_inv_slot(host, player, act.arg as u32, 1)
-                            .filter(|(id, _)| *id == needed)
-                            .is_some()
+            // First check MEAL NBT (unbowled soup/stew waiting in pot); if empty, also check OUTPUT slot 7!
+            if let Some(mut meal) = read_pot_meal(&*host, &data) {
+                let meal_id_str = meal.item().id(&*host).as_str().to_owned();
+                let needed = read_pot_container(&*host, &data, Some(&meal))
+                    .map(|c| c.item().id(&*host).as_str().to_owned())
+                    .unwrap_or_default();
+                let mut scooped = 0u32;
+                loop {
+                    if meal.count() == 0 {
+                        break;
+                    }
+                    if !needed.is_empty() {
+                        let consumed = if act.arg != u16::MAX {
+                            take_from_inv_slot(host, player, act.arg as u32, 1)
+                                .filter(|(id, _)| *id == needed)
+                                .is_some()
+                        } else {
+                            take_matching_inv(host, player, &[needed.as_str()]).is_some()
+                        };
+                        if !consumed {
+                            break;
+                        }
+                    }
+                    if let Some(one) = single_copy(&meal) {
+                        give_or_drop(host, level, player, pos, one);
+                        scooped += 1;
+                    }
+                    if let Some(rem) = meal.clone().shrink(1) {
+                        meal = rem;
+                        if let Some(tag) = meal.to_nbt(&*host) {
+                            let mut next = Compound::default();
+                            next.insert(POT_MEAL.into(), Tag::Compound(tag));
+                            let _ = be.merge_data(host, next);
+                            host.block_entity_sync(pos);
+                        }
+                        if !scoop_all {
+                            break;
+                        }
                     } else {
-                        take_matching_inv(host, player, &[needed.as_str()]).is_some()
-                    };
-                    if !consumed {
+                        // Exact `pot.rs:350`: empty compound merges into nothing, so `Tag::Int(0)` clears MEAL!
+                        let mut next = Compound::default();
+                        next.insert(POT_MEAL.into(), Tag::Int(0));
+                        next.insert(POT_CONTAINER.into(), Tag::Int(0));
+                        let _ = be.merge_data(host, next);
+                        host.block_entity_sync(pos);
                         break;
                     }
                 }
-                if let Some(one) = single_copy(&meal) {
-                    give_or_drop(host, level, player, pos, one);
-                    scooped += 1;
-                }
-                if let Some(rem) = meal.clone().shrink(1) {
-                    meal = rem;
-                } else {
-                    let mut next = Compound::default();
-                    next.insert(POT_MEAL.into(), Tag::Compound(Compound::default()));
-                    next.insert(POT_CONTAINER.into(), Tag::Compound(Compound::default()));
-                    let _ = be.merge_data(host, next);
-                    host.block_entity_sync(pos);
-                    break;
-                }
-                if !scoop_all {
-                    if let Some(tag) = meal.to_nbt(&*host) {
-                        let mut next = Compound::default();
-                        next.insert(POT_MEAL.into(), Tag::Compound(tag));
-                        let _ = be.merge_data(host, next);
-                        host.block_entity_sync(pos);
+                if scooped > 0 {
+                    record_reward(dim, pos, &meal_id_str, scooped);
+                    play_sound(host, level, "handson_delight:pot.scoop", pos, 0.8, 1.0);
+                    if let Some(p) = PARTICLES.get() {
+                        spawn_fx(host, level, pos, p.happy, 4);
                     }
-                    break;
+                } else if !needed.is_empty() {
+                    // Player lacks the required bowl/bottle: soft knock refusal!
+                    play_sound(host, level, "minecraft:block.wood.hit", pos, 0.4, 1.5);
                 }
-            }
-            if scooped > 0 {
-                let scooped_id = meal.item().id(&*host).as_str().to_owned();
-                record_reward(dim, pos, &scooped_id, scooped);
-                play_sound(host, level, "handson_delight:pot.scoop", pos, 0.8, 1.0);
-                if let Some(p) = PARTICLES.get() {
-                    spawn_fx(host, level, pos, p.happy, 4);
+            } else if let Some(out) = get_slot(&*host, be, 7) {
+                let out_id = out.item().id(&*host).as_str().to_owned();
+                let take_n = if scoop_all { out.count() } else { 1 };
+                if let Some(give) = ItemStack::new(out.item(), take_n) {
+                    let rem = out.clone().shrink(take_n);
+                    set_slot(host, be, 7, rem);
+                    host.block_entity_sync(pos);
+                    give_or_drop(host, level, player, pos, give);
+                    record_reward(dim, pos, &out_id, take_n);
+                    play_sound(host, level, "handson_delight:pot.scoop", pos, 0.8, 1.0);
+                    if let Some(p) = PARTICLES.get() {
+                        spawn_fx(host, level, pos, p.happy, 4);
+                    }
                 }
             }
         }
@@ -1225,10 +1304,10 @@ fn handle_skillet_action(
             let empty_slot = (0..cap).find(|&s| get_slot(&*host, be, s).is_none());
             let Some(slot) = empty_slot else { return };
             let want = if act.x_norm != 0 && kind == KIND_SKILLET { SKILLET_BATCH } else { 1 };
-            let Some((id, taken)) = take_from_inv_slot(host, player, act.arg as u32, want) else {
+            let Some((_id, taken)) = take_from_inv_slot(host, player, act.arg as u32, want) else {
                 return;
             };
-            if dishes::find_fry(&id).is_none() {
+            if find_campfire_result(&*host, level, &taken).is_none() {
                 give_or_drop(host, level, player, pos, taken);
                 return;
             }
@@ -1369,10 +1448,10 @@ fn handle_stove_action(
                 (0..6u32).find(|&k| get_slot(&*host, be, k).is_none())
             };
             let Some(spot) = target_spot else { return };
-            let Some((id, one)) = take_from_inv_slot(host, player, act.arg as u32, 1) else {
+            let Some((_id, one)) = take_from_inv_slot(host, player, act.arg as u32, 1) else {
                 return;
             };
-            if dishes::find_fry(&id).is_none() {
+            if find_campfire_result(&*host, level, &one).is_none() {
                 give_or_drop(host, level, player, pos, one);
                 play_sound(host, level, "minecraft:block.wood.hit", pos, 0.35, 1.4);
                 return;
@@ -1546,24 +1625,27 @@ fn server_tick_stations(host: &mut dyn ServerHost) {
         }
     }
 
-    // 2. Tick active runtime stations (Pot attendance clock + Skillet exact two-sided frying)
-    let keys: Vec<([i32; 3], u8, Vec<PlayerRef>)> = {
+    // 2. Tick active runtime stations (Pot attendance clock + Skillet & Stove two-sided frying)
+    // CRITICAL: use `host.level(&dim)` directly so stations keep cooking even after closing/walking away!
+    let Some(level) = host.level(&dim) else { return };
+    let keys: Vec<([i32; 3], u8)> = {
         let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        rt.retain(|_, v| tick.saturating_sub(v.last_touch_tick) < 2400 || !v.viewers.is_empty());
+        rt.retain(|_, v| {
+            let active_work = v.by_hand || v.stove_by_hand.iter().any(|&b| b) || !v.viewers.is_empty();
+            active_work || tick.saturating_sub(v.last_touch_tick) < 2400
+        });
         rt.iter()
             .filter(|((d, _), _)| d == &dim)
-            .map(|((_, p), v)| (*p, v.kind, v.viewers.clone()))
+            .map(|((_, p), v)| (*p, v.kind))
             .collect()
     };
 
-    for (pos, kind, viewers) in keys {
-        let Some(level) = viewers.first().and_then(|p| p.level(&*host)) else {
-            continue;
-        };
+    for (pos, kind) in keys {
         let heated = is_heated(&*host, level, pos, kind);
         match kind {
             KIND_POT => {
-                // Keep `pot.rs` informed of current tick & whether a cook is attending (so it pauses while un-stirred!)
+                // Keep `pot.rs` informed of current tick & whether a cook is attending (so it pauses while un-stirred
+                // when attended, and smoothly resumes unattended cooking after the cook walks away!)
                 if let Some(be) = host.block_entity(level, pos) {
                     let snap = {
                         let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1581,14 +1663,19 @@ fn server_tick_stations(host: &mut dyn ServerHost) {
                     && let Some(cur) = get_slot(&*host, be, 0)
                 {
                     let id = cur.item().id(&*host).as_str().to_owned();
+                    let fry_match = find_campfire_result(&*host, level, &cur);
                     let batch = cur.count().clamp(1, SKILLET_BATCH);
                     let one_sided = id == "minecraft:egg";
-                    // Exact `SkilletCooking.sideTicks`: skilletTicks=200, PACE=1.5 -> 200 * sqrt(batch) / 1.5 / 2.0
-                    let side_ticks = ((200.0 * (batch as f32).sqrt()) / 1.5 / 2.0).round().max(1.0);
+                    // Exact `SkilletCooking.sideTicks`: skilletTicks = clamp(round(orig*0.2), 60..orig), PACE=1.5
+                    let base_ticks = fry_match
+                        .as_ref()
+                        .map(|(_, orig)| ((*orig as f32 * 0.2).round() as i32).clamp(60, 200))
+                        .unwrap_or(120) as f32;
+                    let side_ticks = ((base_ticks * (batch as f32).sqrt()) / 1.5 / 2.0).round().max(1.0);
                     let (finished_now, waiting_pop) = {
                         let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
                         let Some(entry) = rt.get_mut(&(dim.clone(), pos)) else { continue };
-                        if entry.fry_ready || !heated || dishes::find_fry(&id).is_none() {
+                        if entry.fry_ready || !heated || fry_match.is_none() {
                             (false, false)
                         } else {
                             if one_sided {
@@ -1612,15 +1699,14 @@ fn server_tick_stations(host: &mut dyn ServerHost) {
                         }
                     };
                     if waiting_pop {
-                        // Exact `SkilletBehavior.WAITING_POP`: tells the cook by ear "turn me!"
                         play_sound(host, level, "farmersdelight:block.skillet.sizzle", pos, 0.5, 1.35);
                         if let Some(p) = PARTICLES.get() {
-                            spawn_fx(host, level, pos, p.smoke, 2);
+                            spawn_fx(host, level, pos, p.smoke, 1);
                         }
                     }
                     if finished_now
-                        && let Some(fry) = dishes::find_fry(&id)
-                        && let Some(cooked) = stack_from_id(&*host, fry.result, cur.count())
+                        && let Some((out_base, _)) = fry_match
+                        && let Some(cooked) = ItemStack::new(out_base.item(), cur.count())
                     {
                         set_slot(host, be, 0, Some(cooked));
                         set_skillet_by_hand(host, be, pos, true);
@@ -1635,7 +1721,7 @@ fn server_tick_stations(host: &mut dyn ServerHost) {
                 // Exact `StoveCooking.tick`: each of the 6 cast-iron grill spots grills in two halves,
                 // waits at down >= 1.0 smoking & sizzling until turned, and stays cooked on the grate until taken!
                 if let Some(be) = host.block_entity(level, pos) {
-                    let mut finished: Vec<(usize, String)> = Vec::new();
+                    let mut finished: Vec<(usize, ItemStack)> = Vec::new();
                     let mut any_wait_pop = false;
                     let mut mask_arr = [false; 6];
                     for i in 0..6usize {
@@ -1650,13 +1736,14 @@ fn server_tick_stations(host: &mut dyn ServerHost) {
                             continue;
                         };
                         let id = cur.item().id(&*host).as_str().to_owned();
+                        let fry_match = find_campfire_result(&*host, level, &cur);
                         let one_sided = id == "minecraft:egg";
-                        // Exact `StoveCooking.sideTicks`: base campfire 200t / PACE 1.5 / 2.0 = 67 ticks per side
-                        let side_ticks = (200.0f32 / 1.5 / 2.0).round().max(1.0);
+                        let base_ticks = fry_match.as_ref().map(|(_, t)| (*t).min(200)).unwrap_or(100) as f32;
+                        let side_ticks = (base_ticks / 1.5 / 2.0).round().max(1.0);
                         let (done_now, pop, arr) = {
                             let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
                             let Some(entry) = rt.get_mut(&(dim.clone(), pos)) else { continue };
-                            if !entry.stove_by_hand[i] || entry.stove_ready[i] || !heated || dishes::find_fry(&id).is_none() {
+                            if !entry.stove_by_hand[i] || entry.stove_ready[i] || !heated || fry_match.is_none() {
                                 (false, false, entry.stove_by_hand)
                             } else {
                                 if one_sided {
@@ -1683,23 +1770,22 @@ fn server_tick_stations(host: &mut dyn ServerHost) {
                         if pop {
                             any_wait_pop = true;
                         }
-                        if done_now {
-                            finished.push((i, id));
+                        if done_now
+                            && let Some((out_base, _)) = fry_match
+                            && let Some(cooked) = ItemStack::new(out_base.item(), 1)
+                        {
+                            finished.push((i, cooked));
                         }
                     }
                     if any_wait_pop {
                         play_sound(host, level, "farmersdelight:block.skillet.sizzle", pos, 0.45, 1.35);
                         if let Some(p) = PARTICLES.get() {
-                            spawn_fx(host, level, pos, p.smoke, 2);
+                            spawn_fx(host, level, pos, p.smoke, 1);
                         }
                     }
                     if !finished.is_empty() {
-                        for (i, id) in finished {
-                            if let Some(fry) = dishes::find_fry(&id)
-                                && let Some(cooked) = stack_from_id(&*host, fry.result, 1)
-                            {
-                                set_slot(host, be, i as u32, Some(cooked));
-                            }
+                        for (i, cooked) in finished {
+                            set_slot(host, be, i as u32, Some(cooked));
                         }
                         set_stove_mask(host, be, pos, &mask_arr);
                         play_sound(host, level, "farmersdelight:block.skillet.sizzle", pos, 0.65, 0.9);

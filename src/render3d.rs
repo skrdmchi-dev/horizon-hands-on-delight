@@ -46,13 +46,15 @@ pub(crate) fn draw_stations(
         .map(|&v| (v as f64 / 10.0).to_radians())
         .unwrap_or(0.0);
 
-    // Local coordinates in blocks relative to board center (0.5, 0.5), rotated by block facing
+    // Local coordinates in blocks relative to board center (0.5, 0.5), rotated by block facing.
+    // Spots step left-to-right (`local_x`); dashed line runs front-to-back (~90 deg +/- 8 deg) ACROSS the food!
     let item_size = 10.0 / 16.0;
-    let local_z = (spot - 0.5) * item_size;
+    let local_x = (spot - 0.5) * item_size;
+    let local_z = 0.0f64;
     let half_span = item_size * 0.44;
-    let dash = 0.60 / 16.0;
-    let gap = 0.45 / 16.0;
-    let hw = (0.16 / 16.0) * if over_mark { 1.35 } else { 1.0 };
+    let dash = 0.65 / 16.0;
+    let gap = 0.42 / 16.0;
+    let hw = (0.22 / 16.0) * if over_mark { 1.30 } else { 1.0 };
 
     let along_x = angle_rad.cos();
     let along_z = angle_rad.sin();
@@ -69,17 +71,18 @@ pub(crate) fn draw_stations(
     let to_world = |lx: f64, lz: f64| -> [f64; 3] {
         let wx = lx * cr + lz * sr;
         let wz = -lx * sr + lz * cr;
-        [st.x as f64 + 0.5 + wx, st.y as f64 + 1.85 / 16.0, st.z as f64 + 0.5 + wz]
+        // Drawn at y = 2.35/16 (cleanly ON TOP of the 3D food model on the board, never buried inside!)
+        [st.x as f64 + 0.5 + wx, st.y as f64 + 2.35 / 16.0, st.z as f64 + 0.5 + wz]
     };
 
-    let col = if over_mark { 0xE8FFFFFF } else { 0xA0FFFFFF };
+    let col = if over_mark { 0xFFFFFFFF } else { 0xD8FFFFFF };
     let mut out = Vec::with_capacity(16);
     let mut t = -half_span;
     while t < half_span && out.len() < room {
         let t1 = (t + dash).min(half_span);
-        let ax = along_x * t;
+        let ax = local_x + along_x * t;
         let az = local_z + along_z * t;
-        let bx = along_x * t1;
+        let bx = local_x + along_x * t1;
         let bz = local_z + along_z * t1;
         out.push(WorldQuad::new(
             [

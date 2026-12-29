@@ -267,7 +267,7 @@ impl BlockEntityPart for HandsOnBoardPart {
         } else {
             0.0
         };
-        let ky = (3.6 - plunge * 2.2) / 16.0;
+        let ky = (3.8 - plunge * 2.0) / 16.0;
         let tint = if ks.offered { 0x8CFFFFFF } else { 0xFFFFFFFF };
 
         let draw = &mut *e.draw;
@@ -275,9 +275,12 @@ impl BlockEntityPart for HandsOnBoardPart {
         draw.push();
         draw.rotate_about([0.0, 1.0, 0.0], facing_deg(facing), [0.5, 0.0, 0.5]);
         draw.translate([0.5 + ks.knife_x / 16.0, ky, 0.5 + ks.knife_z / 16.0]);
-        draw.rotate_about([0.0, 1.0, 0.0], 90.0 - ks.knife_angle_deg, [0.0; 3]);
-        draw.rotate_about([0.0, 0.0, 1.0], -132.0 - plunge * 24.0, [0.0; 3]);
-        draw.scale([0.56, 0.56, 0.56]);
+        // Exact `BoardBehavior.java:966` (`turn.rotateTo(0, -knifeAngle, 0)`) + `cutting_board.json:90` (`[20, 0, -135]`):
+        // blade runs 100% parallel along the dashed cut line!
+        draw.rotate_about([0.0, 1.0, 0.0], -ks.knife_angle_deg, [0.0; 3]);
+        draw.rotate_about([1.0, 0.0, 0.0], 20.0, [0.0; 3]);
+        draw.rotate_about([0.0, 0.0, 1.0], -135.0 - plunge * 18.0, [0.0; 3]);
+        draw.scale([0.52, 0.52, 0.52]);
         draw.item_tinted(&tool_stack, ItemDisplayContext::Fixed, None, 0, tint);
         draw.pop();
     }
@@ -323,13 +326,14 @@ impl BlockEntityPart for HandsOnSkilletPart {
             .map(|s| (s.fry_up, s.fry_ready, s.toss_age, s.toss_strength, s.count.max(1), s.heated))
             .unwrap_or((0.0, false, -1.0, 0.4, 1, false));
 
-        // Airborne parabolic flip arc (`FLIGHT = 0.32 + 0.12*s`, `HEIGHT = 4.5 + 6.0*s` px)!
+        // Exact `SkilletBehavior.flip`: 0 -> +90° (edge on at apex), then -90° -> 0° landing cleanly!
         let flight = 0.32 + 0.12 * strength;
         let height_blocks = (4.5 + 6.0 * strength) / 16.0;
         let (lift_y, flip_deg) = if toss_t >= 0.0 && toss_t < flight {
             let u = (toss_t / flight).clamp(0.0, 1.0);
             let arc = 4.0 * u * (1.0 - u) * height_blocks;
-            (arc, u * 180.0)
+            let deg = if u < 0.5 { u * 180.0 } else { -90.0 + (u - 0.5) * 180.0 };
+            (arc, deg)
         } else {
             (0.0, 0.0)
         };
@@ -478,10 +482,11 @@ impl BlockEntityPart for HandsOnStovePart {
             let Some(key) = host.item_key(&ident) else { continue };
             let Some(stack) = ItemStack::new(key, 1) else { continue };
 
-            // Exact `StoveBehavior.FLIGHT = 0.30s`, `RISE = 3.0px`
+            // Exact `StoveBehavior.FLIGHT = 0.30s`, `RISE = 3.0px`: 0 -> +90°, then -90° -> 0°
             let (lift_y, flip_deg) = if flip_age >= 0.0 && flip_age < 0.30 {
                 let u = (flip_age / 0.30).clamp(0.0, 1.0);
-                (4.0 * u * (1.0 - u) * (3.0 / 16.0), u * 180.0)
+                let deg = if u < 0.5 { u * 180.0 } else { -90.0 + (u - 0.5) * 180.0 };
+                (4.0 * u * (1.0 - u) * (3.0 / 16.0), deg)
             } else {
                 (0.0, 0.0)
             };
