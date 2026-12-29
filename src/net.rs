@@ -97,4 +97,8 @@ pub(crate) struct StationSync {
     pub bar_slots: Vec<u16>,
     pub bar_items: Vec<String>,
     pub bar_counts: Vec<u8>,
+    /// Diegesis `+N` receive animation trigger whenever cook finishes/takes an item at the station
+    pub reward_seq: u16,
+    pub reward_id: String,
+    pub reward_count: u8,
 }

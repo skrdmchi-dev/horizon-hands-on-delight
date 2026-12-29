@@ -109,6 +109,10 @@ struct StationRuntime {
     stove_last_turn: [u64; 6],
     stove_wait_pop: [u64; 6],
     stove_toss_seq: [u16; 6],
+    // Diegesis `+N` arrival toast/fly animation trigger
+    reward_seq: u16,
+    reward_id: String,
+    reward_count: u8,
     // Shared viewer tracking
     last_touch_tick: u64,
     viewers: Vec<PlayerRef>,
@@ -142,6 +146,9 @@ impl Default for StationRuntime {
             stove_last_turn: [0; 6],
             stove_wait_pop: [0; 6],
             stove_toss_seq: [0; 6],
+            reward_seq: 0,
+            reward_id: String::new(),
+            reward_count: 0,
             last_touch_tick: 0,
             viewers: Vec::new(),
         }
@@ -221,6 +228,14 @@ fn give_or_drop(
     if player.give_stack(host, stack.clone()).is_err() {
         let _ = level.pop_resource(host, [pos[0], pos[1] + 1, pos[2]], stack);
     }
+}
+
+fn record_reward(dim: &str, pos: [i32; 3], item_id: &str, count: u32) {
+    let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = rt.entry((dim.to_owned(), pos)).or_default();
+    entry.reward_seq = entry.reward_seq.wrapping_add(1).max(1);
+    entry.reward_id = item_id.to_owned();
+    entry.reward_count = count.clamp(1, 99) as u8;
 }
 
 fn get_slot(host: &dyn Host, be: BlockEntityRef, slot: u32) -> Option<ItemStack> {
@@ -619,6 +634,9 @@ fn build_sync(
         bar_slots,
         bar_items,
         bar_counts,
+        reward_seq: rt.reward_seq,
+        reward_id: rt.reward_id.clone(),
+        reward_count: rt.reward_count,
     })
 }
 
@@ -837,6 +855,8 @@ fn handle_pot_action(
                 }
             }
             if scooped > 0 {
+                let scooped_id = meal.item().id(&*host).as_str().to_owned();
+                record_reward(dim, pos, &scooped_id, scooped);
                 play_sound(host, level, "handson_delight:pot.scoop", pos, 0.8, 1.0);
                 if let Some(p) = PARTICLES.get() {
                     spawn_fx(host, level, pos, p.happy, 4);
@@ -981,6 +1001,7 @@ fn handle_board_action(
                     host.block_entity_sync(pos);
                     if let Some(out) = stack_from_id(&*host, recipe.result, recipe.count) {
                         give_or_drop(host, level, player, pos, out);
+                        record_reward(dim, pos, recipe.result, recipe.count);
                     }
                     play_sound(host, level, "minecraft:entity.player.levelup", pos, 0.45, 1.4);
                     if let Some(p) = PARTICLES.get() {
@@ -1067,6 +1088,7 @@ fn handle_board_action(
                 }
                 if let Some(out) = stack_from_id(&*host, cut.result, cut.count) {
                     give_or_drop(host, level, player, pos, out);
+                    record_reward(dim, pos, cut.result, cut.count);
                 }
                 if let Some((extra_id, extra_cnt)) = cut.extra
                     && let Some(ex) = stack_from_id(&*host, extra_id, extra_cnt)
@@ -1279,7 +1301,10 @@ fn handle_skillet_action(
                 } else {
                     host.block_entity_sync(pos);
                 }
+                let took_id = st.item().id(&*host).as_str().to_owned();
+                let took_cnt = st.count();
                 give_or_drop(host, level, player, pos, st);
+                record_reward(dim, pos, &took_id, took_cnt);
                 play_sound(host, level, "minecraft:entity.item.pickup", pos, 0.55, 1.3);
             } else if tossed {
                 play_sound(host, level, "minecraft:block.lantern.step", pos, 0.4, 0.9);
@@ -1425,7 +1450,10 @@ fn handle_stove_action(
             if take_ready {
                 set_slot(host, be, spot as u32, None);
                 set_stove_mask(host, be, pos, &mask_arr);
+                let took_id = st.item().id(&*host).as_str().to_owned();
+                let took_cnt = st.count();
                 give_or_drop(host, level, player, pos, st);
+                record_reward(dim, pos, &took_id, took_cnt);
                 play_sound(host, level, "minecraft:entity.item.pickup", pos, 0.55, 1.3);
             } else if turned {
                 set_stove_mask(host, be, pos, &mask_arr);

@@ -120,6 +120,14 @@ struct InvEntry {
 }
 
 #[derive(Clone)]
+struct RewardAnim {
+    item_id: String,
+    count: u8,
+    age: f32,
+    duration: f32,
+}
+
+#[derive(Clone)]
 struct BookRecipe {
     result_id: String,
     label: String,
@@ -180,6 +188,9 @@ struct ClientState {
     /// Exact `StoveBehavior` per-spot flip animation state (6 cast-iron grill spots)
     stove_flip_age: [f32; 6],
     last_stove_toss_seq: [u16; 6],
+    /// Exact Diegesis `+N` fly-to-inventory arrival animations
+    rewards: Vec<RewardAnim>,
+    last_reward_seq: u16,
     /// Frame timing
     started_at: Instant,
     last_frame: Instant,
@@ -241,6 +252,8 @@ impl Default for ClientState {
             last_toss_seq: 0,
             stove_flip_age: [-1.0; 6],
             last_stove_toss_seq: [0; 6],
+            rewards: Vec::new(),
+            last_reward_seq: 0,
             started_at: now,
             last_frame: now,
             bar_items: Vec::new(),
@@ -382,6 +395,21 @@ pub(crate) fn on_sync(mut sync: StationSync) {
             }
         }
     }
+    if s.focused == Some(pos) && !open && sync.reward_seq != s.last_reward_seq {
+        s.last_reward_seq = sync.reward_seq;
+        if !sync.reward_id.is_empty() && sync.reward_count > 0 {
+            s.rewards.push(RewardAnim {
+                item_id: sync.reward_id.clone(),
+                count: sync.reward_count,
+                age: 0.0,
+                duration: 1.35,
+            });
+            if s.rewards.len() > 6 {
+                s.rewards.remove(0);
+            }
+        }
+    }
+    let open_reward_seq = sync.reward_seq;
     s.stations.insert(pos, sync);
     if open {
         s.pending_open = Some(pos);
@@ -395,6 +423,8 @@ pub(crate) fn on_sync(mut sync: StationSync) {
         s.chop_age = -1.0;
         s.toss_age = -1.0;
         s.stove_flip_age = [-1.0; 6];
+        s.rewards.clear();
+        s.last_reward_seq = open_reward_seq;
         s.book_tab = match kind {
             KIND_POT => 0,
             KIND_BOARD => 1,
@@ -682,6 +712,10 @@ fn step_frame_physics(s: &mut ClientState) {
             }
         }
     }
+    for r in &mut s.rewards {
+        r.age += dt;
+    }
+    s.rewards.retain(|r| r.age < r.duration);
 }
 
 pub(crate) fn client_tick(h: &mut dyn ClientHost) {
@@ -1082,7 +1116,7 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         st
     };
 
-    let (book_tab, book_page, book_selected, bar_items, carried_slot, knife_visible) = {
+    let (book_tab, book_page, book_selected, bar_items, carried_slot, knife_visible, rewards) = {
         let s = state();
         (
             s.book_tab,
@@ -1091,6 +1125,7 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
             s.bar_items.clone(),
             s.carried_slot,
             s.knife_visible,
+            s.rewards.clone(),
         )
     };
     let lay = compute_layout(size, bar_items.len());
@@ -1330,6 +1365,86 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
             }
             if hov && carried_slot.is_none() {
                 hover_tip = Some(h.hover_name(&entry.stack));
+            }
+        }
+    }
+
+    // ── 4b. Exact Diegesis `+N` Fly-to-Inventory Arrival Animation (arc from station -> slot flash + rising `+N`) ──
+    if !rewards.is_empty() {
+        let fallback_y = size[1] - 26.0;
+        let bar_right = lay
+            .bar_slots
+            .iter()
+            .map(|r| r[0] + r[2])
+            .fold(size[0] * 0.5 + 10.0, f32::max);
+        let mut extra_idx = 0usize;
+        for rew in &rewards {
+            let matching_slot = bar_items
+                .iter()
+                .position(|e| e.id == rew.item_id)
+                .and_then(|idx| lay.bar_slots.get(idx).copied());
+            let (slot_rect, is_temp_slot) = if let Some(sr) = matching_slot {
+                (sr, false)
+            } else {
+                let sr = [bar_right + 4.0 + extra_idx as f32 * 20.0, fallback_y, 18.0, 18.0];
+                extra_idx += 1;
+                (sr, true)
+            };
+
+            let fly_t = 0.36f32;
+            let sx = size[0] * 0.5 - 8.0;
+            let sy = size[1] * 0.45 - 8.0;
+            let tx = slot_rect[0] + 1.0;
+            let ty = slot_rect[1] + 1.0;
+
+            if rew.age < fly_t {
+                // Stage 1: Parabolic arc from station center down into bottom bar slot!
+                let u = (rew.age / fly_t).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - u).powi(3);
+                let hop = -36.0 * 4.0 * u * (1.0 - u);
+                let ix = sx + (tx - sx) * ease;
+                let iy = sy + (ty - sy) * ease + hop;
+                let sz = 20.0 - 4.0 * ease;
+                let off = (sz - 16.0) * 0.5;
+                draw_item_id_tinted(h, d, &rew.item_id, [ix - off, iy - off], sz, None);
+            } else {
+                // Stage 2: Landed in inventory bar — golden slot glow + temporary slot (for finished meals) + rising `+N`!
+                let post = (rew.age - fly_t).max(0.0);
+                let remain = (rew.duration - fly_t).max(0.1);
+                let norm = (post / remain).clamp(0.0, 1.0);
+                let fade = if norm > 0.65 {
+                    ((1.0 - norm) / 0.35).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if is_temp_slot {
+                    let bg_a = ((0x8Cu32 as f32) * fade).round() as u32;
+                    d.fill(slot_rect, (bg_a << 24) | 0x1E140C);
+                }
+                let flash = (1.0 - (post / 0.38).min(1.0)).powi(2);
+                if flash > 0.01 {
+                    let fa = ((165.0 * flash).round() as u32).min(255);
+                    d.fill(slot_rect, (fa << 24) | 0xF5C24A);
+                }
+                if is_temp_slot {
+                    let pop = 1.0 + 0.16 * flash;
+                    let sz = 16.0 * pop;
+                    let off = (sz - 16.0) * 0.5;
+                    let tint = (((255.0 * fade).round() as u32).clamp(16, 255) << 24) | 0x00FF_FFFF;
+                    draw_item_id_tinted(h, d, &rew.item_id, [tx - off, ty - off], sz, Some(tint));
+                    let cnt = format!("{}", rew.count);
+                    let cw = d.text_width(&cnt) * 0.78;
+                    let ta = (((255.0 * fade).round() as u32).clamp(16, 255) << 24) | 0x00FF_FFFF;
+                    d.text_scaled(&cnt, [slot_rect[0] + slot_rect[2] - cw - 0.5, slot_rect[1] + slot_rect[3] - 7.5], ta, true, 0.78);
+                }
+                // Crisp rising `+1` / `+N` popup directly above the slot!
+                let badge = format!("+{}", rew.count);
+                let bw = d.text_width(&badge) * 0.85;
+                let rise = 14.0 * (1.0 - (1.0 - norm).powi(2));
+                let bx_txt = slot_rect[0] + (slot_rect[2] - bw) * 0.5;
+                let by_txt = slot_rect[1] - 9.0 - rise;
+                let ta = (((255.0 * fade).round() as u32).clamp(16, 255) << 24) | 0x00FF_E680;
+                d.text_scaled(&badge, [bx_txt, by_txt], ta, true, 0.85);
             }
         }
     }
