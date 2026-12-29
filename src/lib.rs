@@ -9,6 +9,7 @@
 //! - Two-sided skillet/stove sizzling & flipping
 //! - Sneak + Right-Click on Cooking Pot still opens classic Farmer's Delight menu.
 
+mod be_render;
 mod dishes;
 mod net;
 mod render3d;
@@ -16,14 +17,14 @@ mod station_ui;
 
 use dishes::{MatchResult, match_board};
 use mod_api::{
-    BlockEntityRef, CameraPoseEvent, ClientHost, ClientTickPostEvent, Compound, Flow, Hand, Hooks,
-    Host, HostSide, HostTransaction, Identifier, InteractionResult, ItemStack, LevelRef,
-    LevelTickPreEvent, ParticleKey, ParticleOptions, PayloadId, PlayerRef, Registrar,
-    RegistrationContext, RenderHandEvent, RightClickBlockEvent, ScreenClosingEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    BlockEntityRef, CameraPoseEvent, ClientHost, ClientTickPostEvent, Compound, ComputeFovEvent,
+    Flow, GuiLayerPreEvent, Hand, Hooks, Host, HostSide, HostTransaction, Identifier,
+    InteractionResult, ItemStack, LevelRef, LevelTickPreEvent, ParticleKey, ParticleOptions,
+    PayloadId, PlayerRef, Registrar, RegistrationContext, RenderHandEvent, RightClickBlockEvent,
+    ScreenClosingEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
-    ScreenTransparentBackgroundEvent, ServerHost, SoundSource, SubmitCustomGeometryEvent, Tag,
-    Text, ToClient,
+    ScreenTransparentBackgroundEvent, ServerHost, SoundSource, StandaloneModelsEvent,
+    SubmitCustomGeometryEvent, Tag, Text, ToClient,
 };
 use net::{
     KIND_BOARD, KIND_POT, KIND_SKILLET, KIND_STOVE, OP_ADD_INV_SLOT, OP_CHOP, OP_CLOSE,
@@ -1098,6 +1099,16 @@ impl Hooks for HandsOnDelight {
                 Ok(())
             },
         ));
+
+        // Attach real 3D BlockEntityPart renderers onto Farmer's Delight's Cooking Pot & Cutting Board!
+        let pot_block = r.block_key(POT_ID);
+        r.block_entity_part_on_block(pot_block, be_render::HandsOnPotPart);
+        let board_block = r.block_key(BOARD_ID);
+        r.block_entity_part_on_block(board_block, be_render::HandsOnBoardPart);
+    }
+
+    fn standalone_models(&self, _cx: &RegistrationContext, e: &mut StandaloneModelsEvent<'_>) {
+        e.models.push(be_render::LADLE_MODEL_ID.to_owned());
     }
 
     fn right_click_block(&self, host: HostSide<'_>, e: &mut RightClickBlockEvent<'_>) -> Flow {
@@ -1172,6 +1183,18 @@ impl Hooks for HandsOnDelight {
 
     fn camera_pose(&self, host: &dyn ClientHost, e: &mut CameraPoseEvent<'_>) {
         station_ui::camera_pose(host, e.position, &mut e.yaw, &mut e.pitch);
+    }
+
+    fn compute_fov(&self, host: &dyn ClientHost, e: &mut ComputeFovEvent) {
+        station_ui::compute_fov(host, &mut e.degrees);
+    }
+
+    fn gui_layer_pre(&self, host: &dyn ClientHost, _e: &mut GuiLayerPreEvent<'_>) -> Flow {
+        if station_ui::active(host) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
     }
 
     fn render_hand(&self, host: &dyn ClientHost, _e: &mut RenderHandEvent<'_, '_>) -> Flow {

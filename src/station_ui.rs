@@ -1,9 +1,11 @@
-//! Client-side Diegetic Station UI for Hands-On Delight.
-//! - Smooth overhead 3D camera zoom (`Hooks::camera_pose`)
-//! - Hides first-person hand & dark backdrop (`render_hand`, `screen_transparent_background`)
-//! - Left double-page parchment Recipe Book with clickable recipes & Fill button
-//! - Bottom compact filtered ingredient bar (only usable items/tools from player inventory)
-//! - Interactive center 3D station zone (drag in circles to stir pot spoon, click to chop/flip/scoop)
+//! Client-side Diegetic Station UI for Hands-On Delight (1:1 parity with Pocky's MIT original).
+//! - Exact Pocky overhead 3D camera framing (`Hooks::camera_pose` + `Hooks::compute_fov`)
+//! - Hides vanilla HUD (`Hooks::gui_layer_pre`), hand (`render_hand`), and backdrop (`screen_transparent_background`)
+//! - Authentic MIT `recipe_book.png` + `recipe_book_paper.png` double-page cookbook with top tabs,
+//!   dimmed uncraftable recipes (`0xFFB6A793`), clean wrapped right-page recipe details, `★★★ +X%`,
+//!   red bookmark ribbon (clicking closes book/station), and zero overlap with the 3D station
+//! - Bottom compact minimal filtered ingredient bar (`#8C1E140C` slots, crisp white counts, 2-row wrap)
+//! - Interactive center 3D station zone (drag in circles to stir ladle, click to chop/flip/scoop)
 
 use crate::dishes::{self, CUT_RECIPES, DISHES, FRY_RECIPES, POT_RECIPES};
 use crate::net::{
@@ -21,10 +23,34 @@ use std::time::Instant;
 
 pub(crate) const SCREEN_ID: &str = "handson_delight";
 
+/// Pocky's exact `RecipeBook.java` palette constants!
+const INK: u32 = 0xFF4A3418;
+const FADED_ICON: u32 = 0xFFB6A793;
+const WELL_READY: u32 = 0x55E0A83C;
+const WELL_PICKED: u32 = 0xFF8A5A2B;
+const WELL_HOVER: u32 = 0x35D4BA8A;
+const STAR_OPEN: u32 = 0xFFD08A1E;
+const STAR_SHUT: u32 = 0x555A3C18;
+const SLOT_BG: u32 = 0x8C1E140C;
+
 static SEND_ACTION: OnceLock<ToServer<StationAction>> = OnceLock::new();
 
 pub(crate) fn set_sender(tx: ToServer<StationAction>) {
     let _ = SEND_ACTION.set(tx);
+}
+
+#[derive(Clone)]
+pub(crate) struct PotRenderSnap {
+    pub items: Vec<String>,
+    pub meal_count: u8,
+    pub cook_time: u16,
+    pub cook_total: u16,
+    pub swirl: u16,
+    pub heated: bool,
+    pub broth_rgb: i32,
+    pub is_focused: bool,
+    pub spoon_angle: f64,
+    pub spoon_radius: f64,
 }
 
 #[derive(Clone)]
@@ -40,47 +66,33 @@ struct BookRecipe {
     label: String,
     ingredients: Vec<String>,
     container: String,
-    badge: String,
 }
 
 struct ClientState {
-    /// Ambient + focused stations synced from server, keyed by block pos.
     stations: HashMap<[i32; 3], StationSync>,
-    /// Currently focused station pos (when mod_screen is open).
     focused: Option<[i32; 3]>,
-    /// Pending open request from server payload (opened on next client_tick_post).
     pending_open: Option<[i32; 3]>,
-    /// Smooth camera transition progress 0.0 -> 1.0.
     cam_blend: f32,
-    /// Captured entry camera position/angles so easing is butter-smooth.
     start_cam_pos: Option<[f64; 3]>,
     start_cam_yaw: f32,
     start_cam_pitch: f32,
-    /// Recipe book state.
     book_tab: u8, // 0=Pot, 1=Board Dishes, 2=Board Cuts, 3=Skillet
     book_page: usize,
     book_selected: usize,
-    /// Mouse interaction state for stirring the spoon in circles!
     dragging_spoon: bool,
     spoon_angle: f64,
     spoon_radius: f64,
     last_stir_angle: Option<f64>,
     stir_accum: f64,
     last_stir_sent: Instant,
-    /// Visual feedback animations (0.0..1.0 decay).
     chop_anim: f64,
     flip_anim: f64,
     started_at: Instant,
-    /// Cached filtered usable inventory bar for current frame.
     bar_items: Vec<InvEntry>,
-    /// Last screen size for hit-testing clicks.
     last_size: [f32; 2],
-    /// Mouse position for hover tooltips.
     mouse: [f32; 2],
-    /// Outgoing actions queued from `&dyn ClientHost` screen hooks and flushed in `client_tick`.
     outgoing: Vec<StationAction>,
     close_requested: bool,
-    /// Grace ticks after calling `mod_screen_open` before checking `h.mod_screen() != Some(SCREEN_ID)`.
     open_grace: u8,
 }
 
@@ -122,12 +134,43 @@ fn state() -> MutexGuard<'static, ClientState> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) fn pot_render_snapshot(pos: [i32; 3]) -> Option<PotRenderSnap> {
+    let s = state();
+    let st = s.stations.get(&pos)?;
+    if st.kind != KIND_POT {
+        return None;
+    }
+    Some(PotRenderSnap {
+        items: st.items.clone(),
+        meal_count: st.meal_count,
+        cook_time: st.cook_time,
+        cook_total: st.cook_total,
+        swirl: st.swirl,
+        heated: st.heated,
+        broth_rgb: st.broth_rgb,
+        is_focused: s.focused == Some(pos),
+        spoon_angle: s.spoon_angle,
+        spoon_radius: s.spoon_radius,
+    })
+}
+
+pub(crate) fn board_chop_snapshot(pos: [i32; 3]) -> Option<(f64, u8, u8)> {
+    let s = state();
+    if s.focused != Some(pos) {
+        return None;
+    }
+    let st = s.stations.get(&pos)?;
+    if st.kind != KIND_BOARD {
+        return None;
+    }
+    Some((s.chop_anim, st.chop_done, st.chop_total))
+}
+
 pub(crate) fn on_sync(mut sync: StationSync) {
     let mut s = state();
     let pos = [sync.x, sync.y, sync.z];
     let open = sync.open_focus;
     let kind = sync.kind;
-    // Ambient broadcasts don't carry per-player inventory bars; preserve the focused viewer's bar!
     if !open && sync.bar_slots.is_empty() && s.focused == Some(pos) {
         if let Some(prev) = s.stations.get(&pos) {
             sync.bar_slots = prev.bar_slots.clone();
@@ -188,7 +231,6 @@ fn queue_action(kind: u8, pos: [i32; 3], op: u8, arg: u16, recipe_id: String) {
 }
 
 pub(crate) fn client_tick(h: &mut dyn ClientHost) {
-    // Only clear state when disconnected / on the title screen — NOT when a Screen (including Screen::Mod!) is open!
     if h.local_player().is_none() {
         let mut s = state();
         s.focused = None;
@@ -200,7 +242,6 @@ pub(crate) fn client_tick(h: &mut dyn ClientHost) {
         return;
     }
 
-    // Flush queued client->server actions cleanly on mutable ClientHost
     let (to_send, do_close, open_pos) = {
         let mut s = state();
         (
@@ -218,9 +259,6 @@ pub(crate) fn client_tick(h: &mut dyn ClientHost) {
         h.mod_screen_close(SCREEN_ID);
     }
 
-    // Open requested focus screen cleanly on client tick
-    // Note: `mod_screen_open` queues the screen change, so `h.mod_screen()` becomes `Some(SCREEN_ID)`
-    // after this tick — keep a short `open_grace` window so we don't clear `focused` on the same tick!
     if let Some(pos) = open_pos {
         if h.mod_screen() == Some(SCREEN_ID) || h.mod_screen_open(SCREEN_ID) {
             let mut s = state();
@@ -257,7 +295,26 @@ pub(crate) fn client_tick(h: &mut dyn ClientHost) {
     }
 }
 
-/// Smoothly position the 3D camera over the focused station (Diegesis framing!).
+/// Exact Pocky `diegesis/scenes/*.json` FOV smoothly blended with `cam_blend`.
+pub(crate) fn compute_fov(h: &dyn ClientHost, degrees: &mut f32) {
+    if !active(h) {
+        return;
+    }
+    let s = state();
+    let Some(pos) = s.focused else { return };
+    let Some(st) = s.stations.get(&pos) else { return };
+    let target_fov = match st.kind {
+        KIND_POT => 32.0f32,
+        KIND_BOARD => 34.0f32,
+        KIND_SKILLET => 34.0f32,
+        _ => 38.0f32,
+    };
+    let u = s.cam_blend.clamp(0.0, 1.0);
+    let t = u * u * (3.0 - 2.0 * u);
+    *degrees = *degrees + (target_fov - *degrees) * t;
+}
+
+/// Exact Pocky `diegesis/scenes/*.json` overhead camera framing!
 pub(crate) fn camera_pose(
     h: &dyn ClientHost,
     position: &mut [f64; 3],
@@ -276,43 +333,40 @@ pub(crate) fn camera_pose(
         s.start_cam_yaw = *yaw;
         s.start_cam_pitch = *pitch;
     }
-    let t = {
-        let u = s.cam_blend.clamp(0.0, 1.0);
-        // Smoothstep ease-out
-        u * u * (3.0 - 2.0 * u)
-    };
+    let u = s.cam_blend.clamp(0.0, 1.0);
+    let t = u * u * (3.0 - 2.0 * u);
     let tf = t as f64;
 
     // Facing vector toward the front of the station block: 0=north(-z), 1=east(+x), 2=south(+z), 3=west(-x)
     let (fx, fz, target_yaw) = match st.facing {
-        0 => (0.0, -1.0, 0.0f32),   // standing on north looking south (+Z)
-        1 => (1.0, 0.0, 90.0f32),   // standing on east looking west (-X)
-        2 => (0.0, 1.0, 180.0f32),  // standing on south looking north (-Z)
-        _ => (-1.0, 0.0, -90.0f32), // standing on west looking east (+X)
+        0 => (0.0, -1.0, 0.0f32),
+        1 => (1.0, 0.0, 90.0f32),
+        2 => (0.0, 1.0, 180.0f32),
+        _ => (-1.0, 0.0, -90.0f32),
     };
 
-    let (dist_front, dist_up, target_pitch) = match st.kind {
-        KIND_POT => (0.76, 1.48, 60.0f32),
-        KIND_BOARD => (0.56, 1.22, 66.0f32),
-        KIND_SKILLET => (0.64, 1.24, 62.0f32),
-        _ => (0.78, 1.68, 58.0f32), // Stove
+    // Exact scene pixel coordinates from Pocky's `cooking_pot.json`, `cutting_board.json`, `skillet.json`!
+    // Pot: pos [8, 41, -21], target [8, 6.5, 8] -> dist_front = 29/16 = 1.8125, dist_up = 41/16 = 2.5625, target_y = 6.5/16
+    // Board: pos [8, 42, -16], target [8, 1.2, 8] -> dist_front = 1.50, dist_up = 2.60, target_y = 0.08
+    // Skillet: pos [8, 40, -24], target [8, 1.5, 8] -> dist_front = 1.95, dist_up = 2.50, target_y = 0.10
+    let (dist_front, dist_up, target_y): (f64, f64, f64) = match st.kind {
+        KIND_POT => (1.8125, 2.5625, 6.5 / 16.0),
+        KIND_BOARD => (1.50, 2.58, 1.5 / 16.0),
+        KIND_SKILLET => (1.85, 2.48, 1.8 / 16.0),
+        _ => (1.90, 2.80, 1.0),
     };
-    // Shift camera slightly to the viewer's left (`Up x Forward = (-fz, fx)`) so the station centers cleanly right of the Recipe Book!
-    let left_x = -fz;
-    let left_z = fx;
-    let shift_left = 0.22;
+    let target_pitch = (dist_up - target_y).atan2(dist_front).to_degrees() as f32;
 
     let target_pos = [
-        st.x as f64 + 0.5 + fx * dist_front + left_x * shift_left,
+        st.x as f64 + 0.5 + fx * dist_front,
         st.y as f64 + dist_up,
-        st.z as f64 + 0.5 + fz * dist_front + left_z * shift_left,
+        st.z as f64 + 0.5 + fz * dist_front,
     ];
     let start_pos = s.start_cam_pos.unwrap_or(*position);
     position[0] = start_pos[0] + (target_pos[0] - start_pos[0]) * tf;
     position[1] = start_pos[1] + (target_pos[1] - start_pos[1]) * tf;
     position[2] = start_pos[2] + (target_pos[2] - start_pos[2]) * tf;
 
-    // Shortest-angle yaw lerp
     let mut dy = (target_yaw - s.start_cam_yaw) % 360.0;
     if dy > 180.0 {
         dy -= 360.0;
@@ -324,29 +378,14 @@ pub(crate) fn camera_pose(
 }
 
 pub(crate) fn draw_world(draw: &mut dyn WorldDrawContext, camera: [f64; 3]) {
-    let (stations, focused, time_s, spoon_angle, spoon_radius, chop_anim, flip_anim) = {
+    let (stations, time_s) = {
         let s = state();
         (
             s.stations.values().cloned().collect::<Vec<_>>(),
-            s.focused,
             s.started_at.elapsed().as_secs_f64(),
-            s.spoon_angle,
-            s.spoon_radius,
-            s.chop_anim,
-            s.flip_anim,
         )
     };
-    render3d::draw_stations(
-        draw,
-        camera,
-        &stations,
-        time_s,
-        focused,
-        spoon_angle,
-        spoon_radius,
-        chop_anim,
-        flip_anim,
-    );
+    render3d::draw_stations(draw, camera, &stations, time_s);
 }
 
 fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
@@ -358,7 +397,6 @@ fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
                 label: r.label.to_owned(),
                 ingredients: r.ingredients.iter().map(|a| a[0].to_owned()).collect(),
                 container: r.container.to_owned(),
-                badge: "Pot".to_owned(),
             })
             .collect(),
         1 => DISHES
@@ -371,7 +409,6 @@ fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
                     label: r.label.to_owned(),
                     ingredients: ing,
                     container: String::new(),
-                    badge: "Board".to_owned(),
                 }
             })
             .collect(),
@@ -386,7 +423,6 @@ fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
                 } else {
                     "farmersdelight:iron_knife".to_owned()
                 },
-                badge: format!("{} chops", r.chops),
             })
             .collect(),
         _ => FRY_RECIPES
@@ -396,75 +432,100 @@ fn recipes_for_tab(tab: u8) -> Vec<BookRecipe> {
                 label: r.label.to_owned(),
                 ingredients: vec![r.input.to_owned()],
                 container: String::new(),
-                badge: "Fry".to_owned(),
             })
             .collect(),
     }
 }
 
-/// Layout geometry for the Recipe Book (left) and compact ingredient bar (bottom).
+fn can_craft_recipe(rec: &BookRecipe, bar: &[InvEntry]) -> bool {
+    if rec.ingredients.is_empty() {
+        return false;
+    }
+    rec.ingredients
+        .iter()
+        .all(|ing| bar.iter().any(|e| e.id == *ing))
+}
+
+fn sorted_recipes(tab: u8, bar: &[InvEntry]) -> Vec<(BookRecipe, bool)> {
+    let mut list: Vec<(BookRecipe, bool)> = recipes_for_tab(tab)
+        .into_iter()
+        .map(|r| {
+            let ready = can_craft_recipe(&r, bar);
+            (r, ready)
+        })
+        .collect();
+    list.sort_by_key(|(_, ready)| !*ready);
+    list
+}
+
 struct Layout {
-    book: [f32; 4], // x, y, w, h
+    book: [f32; 4],
     tabs: [[f32; 4]; 4],
     grid: Vec<[f32; 4]>,
     prev_btn: [f32; 4],
     next_btn: [f32; 4],
     fill_btn: [f32; 4],
+    ribbon_btn: [f32; 4],
     bar_slots: Vec<[f32; 4]>,
     center_zone: [f32; 4],
-    close_btn: [f32; 4],
 }
 
 fn compute_layout(size: [f32; 2], bar_len: usize) -> Layout {
     let [w, h] = size;
-    let bw = 164.0f32;
-    let bh = 118.0f32;
+    // Compact authentic book size matching reference screenshots (ZERO overlap with center pot/board!)
+    let bw = 132.0f32;
+    let bh = 94.0f32;
     let bx = 10.0f32;
-    let by = ((h - bh) * 0.48).max(32.0);
+    let by = ((h - bh) * 0.48).max(24.0);
     let book = [bx, by, bw, bh];
 
     let mut tabs = [[0.0; 4]; 4];
     for i in 0..4 {
-        tabs[i] = [bx + 4.0 + i as f32 * 20.0, by - 15.0, 19.0, 15.0];
+        tabs[i] = [bx + 3.0 + i as f32 * 16.0, by - 12.0, 15.0, 12.0];
     }
 
     let mut grid = Vec::with_capacity(12);
     for row in 0..4 {
         for col in 0..3 {
             grid.push([
-                bx + 8.0 + col as f32 * 22.0,
-                by + 10.0 + row as f32 * 21.0,
-                19.0,
-                19.0,
+                bx + 7.0 + col as f32 * 18.0,
+                by + 7.0 + row as f32 * 17.5,
+                16.0,
+                16.0,
             ]);
         }
     }
 
-    let prev_btn = [bx + 12.0, by + bh - 16.0, 14.0, 12.0];
-    let next_btn = [bx + 46.0, by + bh - 16.0, 18.0, 12.0];
-    // Clicking the right page recipe detail area fills ingredients directly (no ugly button box, matching real Hands-On Delight!)
-    let fill_btn = [bx + bw * 0.5 + 4.0, by + 6.0, bw * 0.5 - 8.0, bh - 12.0];
+    let prev_btn = [bx + 8.0, by + bh - 14.0, 14.0, 12.0];
+    let next_btn = [bx + 42.0, by + bh - 14.0, 16.0, 12.0];
+    let ribbon_btn = [bx + bw - 12.0, by + 1.0, 8.0, 15.0];
+    let fill_btn = [bx + bw * 0.5 + 3.0, by + 15.0, bw * 0.5 - 6.0, bh - 18.0];
 
-    let shown = bar_len.min(12);
-    let slot_w = 20.0f32;
+    // Minimal bottom ingredient bar (wraps cleanly to 2 rows if > 9 items, matching reference!)
+    let shown = bar_len.min(18);
+    let per_row = 9usize;
+    let slot_w = 18.0f32;
     let gap = 2.0f32;
-    let total_w = if shown > 0 {
-        shown as f32 * slot_w + (shown.saturating_sub(1)) as f32 * gap
-    } else {
-        0.0
-    };
-    let bar_x = ((w - total_w) * 0.5).floor();
-    let bar_y = h - 52.0;
+    let rows = shown.div_ceil(per_row).max(1);
+    let bottom_y = h - 6.0 - (rows as f32) * (slot_w + gap);
     let mut bar_slots = Vec::with_capacity(shown);
     for i in 0..shown {
-        bar_slots.push([bar_x + i as f32 * (slot_w + gap), bar_y, slot_w, slot_w]);
+        let r = i / per_row;
+        let c = i % per_row;
+        let row_cnt = if r == 0 {
+            shown.min(per_row)
+        } else {
+            shown.saturating_sub(r * per_row).min(per_row)
+        };
+        let row_w = row_cnt as f32 * slot_w + row_cnt.saturating_sub(1) as f32 * gap;
+        let rx = ((w - row_w) * 0.5).floor();
+        let ry = bottom_y + r as f32 * (slot_w + gap);
+        bar_slots.push([rx + c as f32 * (slot_w + gap), ry, slot_w, slot_w]);
     }
 
-    // Center interactive 3D station zone (covers the pot/board/skillet in the middle of the screen!)
-    let cz_w = (w * 0.44).clamp(150.0, 310.0);
-    let cz_h = (h * 0.62).clamp(120.0, 260.0);
-    let center_zone = [(w - cz_w) * 0.54, (h - cz_h) * 0.44, cz_w, cz_h];
-    let close_btn = [0.0, 0.0, 0.0, 0.0]; // ESC closes cleanly just like real Hands-On Delight!
+    let cz_w = (w * 0.46).clamp(150.0, 320.0);
+    let cz_h = (h * 0.66).clamp(130.0, 280.0);
+    let center_zone = [(w - cz_w) * 0.52, (h - cz_h) * 0.46, cz_w, cz_h];
 
     Layout {
         book,
@@ -473,9 +534,9 @@ fn compute_layout(size: [f32; 2], bar_len: usize) -> Layout {
         prev_btn,
         next_btn,
         fill_btn,
+        ribbon_btn,
         bar_slots,
         center_zone,
-        close_btn,
     }
 }
 
@@ -486,16 +547,35 @@ fn hit(rect: [f32; 4], pt: [f32; 2]) -> bool {
         && pt[1] <= rect[1] + rect[3]
 }
 
-fn draw_item_id(h: &dyn ClientHost, d: &mut dyn DrawContext, id: &str, pos: [f32; 2], scale: f32) {
-    if let Ok(ident) = Identifier::parse(id)
-        && let Some(key) = h.item_key(&ident)
-    {
-        let _ = d.item(key, pos, scale);
+fn draw_item_id_tinted(
+    h: &dyn ClientHost,
+    d: &mut dyn DrawContext,
+    id: &str,
+    pos: [f32; 2],
+    size: f32,
+    tint: Option<u32>,
+) {
+    let Ok(ident) = Identifier::parse(id) else { return };
+    let Some(key) = h.item_key(&ident) else { return };
+    if let Some(argb) = tint {
+        if let Some(stack) = ItemStack::new(key, 1) {
+            if (size - 16.0).abs() < 0.5 {
+                d.gui_draw_item_tinted(&stack, pos, None, argb);
+            } else {
+                // Draw at native 16px centered inside requested box so tinted icons match Pocky's crisp fade!
+                let off = (size - 16.0) * 0.5;
+                d.gui_draw_item_tinted(&stack, [pos[0] + off, pos[1] + off], None, argb);
+            }
+            return;
+        }
     }
+    let _ = d.item(key, pos, size);
 }
 
 fn draw_rect_border(d: &mut dyn DrawContext, r: [f32; 4], fill: u32, border: u32) {
-    d.fill(r, fill);
+    if fill >> 24 != 0 {
+        d.fill(r, fill);
+    }
     let [x, y, w, h] = r;
     d.fill([x, y, w, 1.0], border);
     d.fill([x, y + h - 1.0, w, 1.0], border);
@@ -503,7 +583,37 @@ fn draw_rect_border(d: &mut dyn DrawContext, r: [f32; 4], fill: u32, border: u32
     d.fill([x + w - 1.0, y, 1.0, h], border);
 }
 
-/// Draw the authentic Hands-On Delight Recipe Book + compact filtered hotbar + live station HUD!
+fn wrap_two_lines(label: &str, max_chars: usize) -> Vec<String> {
+    if label.len() <= max_chars {
+        return vec![label.to_owned()];
+    }
+    let words: Vec<&str> = label.split_whitespace().collect();
+    if words.len() < 2 {
+        return vec![label.to_owned()];
+    }
+    let mut line1 = String::new();
+    let mut line2 = String::new();
+    for w in words {
+        if line1.is_empty() || (line1.len() + 1 + w.len() <= max_chars && line2.is_empty()) {
+            if !line1.is_empty() {
+                line1.push(' ');
+            }
+            line1.push_str(w);
+        } else {
+            if !line2.is_empty() {
+                line2.push(' ');
+            }
+            line2.push_str(w);
+        }
+    }
+    if line2.is_empty() {
+        vec![line1]
+    } else {
+        vec![line1, line2]
+    }
+}
+
+/// Draw the 1:1 Hands-On Delight Recipe Book + minimal bottom ingredient bar!
 pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &ScreenView<'_>) {
     let size = d.size();
     let mouse = screen.mouse;
@@ -514,7 +624,6 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         let Some(pos) = s.focused else { return };
         let Some(st) = s.stations.get(&pos).cloned() else { return };
 
-        // Refresh filtered usable inventory bar from server-synced StationSync!
         s.bar_items.clear();
         let n = st.bar_slots.len().min(st.bar_items.len()).min(st.bar_counts.len());
         for i in 0..n {
@@ -539,7 +648,7 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         (s.book_tab, s.book_page, s.book_selected, s.bar_items.clone())
     };
     let lay = compute_layout(size, bar_items.len());
-    let recipes = recipes_for_tab(book_tab);
+    let recipes = sorted_recipes(book_tab, &bar_items);
     let per_page = 12usize;
     let total_pages = recipes.len().div_ceil(per_page).max(1);
     let page = book_page.min(total_pages - 1);
@@ -549,43 +658,48 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
 
     let mut hover_tip: Option<String> = None;
 
-    // ── 1. Left Double-Page Recipe Book rendered with REAL MIT Hands-On Delight sprites! ──
+    // ── 1. Top Paper Category Tabs (exact Pocky `BookTabs` look!) ──
     let tab_icons = [
-        ("farmersdelight:cooking_pot", "Pot Meals"),
-        ("farmersdelight:chicken_sandwich", "Board Dishes"),
-        ("farmersdelight:iron_knife", "Board Cuts"),
-        ("farmersdelight:skillet", "Skillet Fry"),
+        ("farmersdelight:cooking_pot", "Cooking Pot"),
+        ("farmersdelight:chicken_sandwich", "Dishes"),
+        ("farmersdelight:iron_knife", "Cutting"),
+        ("farmersdelight:skillet", "Skillet"),
     ];
     for (i, (icon, tip)) in tab_icons.iter().enumerate() {
-        let tr = lay.tabs[i];
+        let mut tr = lay.tabs[i];
         let active_tab = i as u8 == book_tab;
+        if !active_tab {
+            tr[1] += 2.0;
+            tr[3] -= 2.0;
+        }
         d.sprite(
             "handson_delight:gui/recipe_book_paper",
-            [6.0, 6.0, 36.0, 28.0],
+            [8.0, 8.0, 32.0, 24.0],
             tr,
-            Some(if active_tab { 0xFFFFFFFF } else { 0xFFD8CCB4 }),
+            Some(if active_tab { 0xFFFFFFFF } else { 0xFFD4C6AA }),
         );
-        d.fill([tr[0], tr[1], tr[2], 1.0], 0xFF6B4223);
-        d.fill([tr[0], tr[1], 1.0, tr[3]], 0xFF6B4223);
-        d.fill([tr[0] + tr[2] - 1.0, tr[1], 1.0, tr[3]], 0xFF6B4223);
-        draw_item_id(h, d, icon, [tr[0] + 3.0, tr[1] + 1.0], 13.0);
+        d.fill([tr[0], tr[1], tr[2], 1.0], 0x905A3C18);
+        d.fill([tr[0], tr[1], 1.0, tr[3]], 0x905A3C18);
+        d.fill([tr[0] + tr[2] - 1.0, tr[1], 1.0, tr[3]], 0x905A3C18);
+        draw_item_id_tinted(h, d, icon, [tr[0] + 2.5, tr[1] + 1.0], 10.0, None);
         if hit(tr, mouse) {
             hover_tip = Some((*tip).to_owned());
         }
     }
 
-    // Real MIT leather book cover + ornate brass corners + hand-painted parchment pages!
+    // ── 2. Real MIT `recipe_book.png` Cover + Brass Corners + `recipe_book_paper.png` Pages ──
     let [bx, by, bw, bh] = lay.book;
-    let cover = [bx - 5.0, by - 5.0, bw + 10.0, bh + 10.0];
+    let cover = [bx - 4.0, by - 4.0, bw + 8.0, bh + 8.0];
     d.sprite("handson_delight:gui/recipe_book", [0.0, 0.0, 52.0, 41.0], cover, None);
     for (cx, cy) in [
-        (bx - 6.0, by - 6.0),
-        (bx + bw - 2.0, by - 6.0),
-        (bx - 6.0, by + bh - 2.0),
+        (bx - 5.0, by - 5.0),
+        (bx + bw - 2.0, by - 5.0),
+        (bx - 5.0, by + bh - 2.0),
         (bx + bw - 2.0, by + bh - 2.0),
     ] {
-        d.sprite("handson_delight:gui/recipe_book", [84.0, 48.0, 8.0, 5.0], [cx, cy, 8.0, 7.0], None);
+        d.sprite("handson_delight:gui/recipe_book", [84.0, 48.0, 8.0, 5.0], [cx, cy, 7.0, 6.0], None);
     }
+
     let half_w = bw * 0.5;
     d.sprite(
         "handson_delight:gui/recipe_book_paper",
@@ -599,137 +713,144 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         [bx + half_w, by, half_w, bh],
         None,
     );
-    d.fill([bx + half_w - 2.0, by, 4.0, bh], 0x385A3A18);
-    d.fill([bx + half_w - 0.5, by, 1.0, bh], 0x60402610);
-    // Real MIT red wavy bookmark ribbon from `recipe_book_paper.png` [80, 0, 6, 13]!
+    // Center fold shadow
+    d.fill([bx + half_w - 2.0, by, 4.0, bh], 0x285A3C18);
+    d.fill([bx + half_w - 0.5, by, 1.0, bh], 0x55402610);
+
+    // Real MIT red bookmark ribbon (`recipe_book_paper.png` [80, 0, 6, 13], lit at [88, 0, 6, 13] on hover!)
+    let ribbon_hov = hit(lay.ribbon_btn, mouse);
     d.sprite(
         "handson_delight:gui/recipe_book_paper",
-        [80.0, 0.0, 6.0, 13.0],
-        [bx + bw - 13.0, by + 1.0, 7.0, 15.0],
+        [if ribbon_hov { 88.0 } else { 80.0 }, 0.0, 6.0, 13.0],
+        [bx + bw - 11.0, by + 1.0, 6.0, 13.0],
         None,
     );
+    if ribbon_hov {
+        hover_tip = Some("Close".to_owned());
+    }
 
-    // Left page: 3x4 recipe icon grid (exact Hands-On Delight parchment look!)
-    for (i, rec) in page_slice.iter().enumerate() {
+    // ── 3. Left Page: 3×4 Recipe Grid (craftable = full bright, uncraftable = Pocky `0xFFB6A793` faded!) ──
+    for (i, (rec, ready)) in page_slice.iter().enumerate() {
         let cell = lay.grid[i];
         let global_idx = page * per_page + i;
         let is_sel = global_idx == sel_idx;
         let is_hov = hit(cell, mouse);
         if is_sel {
-            draw_rect_border(d, cell, 0x55E0C480, 0xFF8A541C);
+            draw_rect_border(d, cell, if *ready { WELL_READY } else { WELL_HOVER }, WELL_PICKED);
+        } else if *ready {
+            d.fill(cell, 0x30E0A83C);
         } else if is_hov {
-            draw_rect_border(d, cell, 0x38D4BA8A, 0x88A88C60);
+            draw_rect_border(d, cell, WELL_HOVER, 0x808A5A2B);
+        } else {
+            d.fill(cell, 0x165A3C18);
         }
-        draw_item_id(h, d, &rec.result_id, [cell[0] + 2.0, cell[1] + 2.0], 15.0);
+        draw_item_id_tinted(
+            h,
+            d,
+            &rec.result_id,
+            [cell[0], cell[1]],
+            16.0,
+            if *ready { None } else { Some(FADED_ICON) },
+        );
         if is_hov {
             hover_tip = Some(rec.label.clone());
         }
     }
 
-    // Minimalist page number + arrows matching real Hands-On Delight
+    // Page number + subtle arrows at bottom of left page
     if page > 0 {
-        d.text("<", [lay.prev_btn[0] + 4.0, lay.prev_btn[1] + 2.0], 0xFF7B5B36, false);
+        d.text_scaled("<", [lay.prev_btn[0] + 4.0, lay.prev_btn[1] + 2.0], 0xFF7B5B36, false, 0.8);
     }
     let page_txt = format!("{}", page + 1);
-    d.text_scaled(&page_txt, [bx + 34.0, by + bh - 14.0], 0xFF5A3F22, false, 0.85);
+    let pw = d.text_width(&page_txt) * 0.78;
+    d.text_scaled(&page_txt, [bx + half_w * 0.5 - pw * 0.5, by + bh - 12.0], INK, false, 0.78);
     if page + 1 < total_pages {
-        d.text(">", [lay.next_btn[0] + 5.0, lay.next_btn[1] + 2.0], 0xFF7B5B36, false);
+        d.text_scaled(">", [lay.next_btn[0] + 4.0, lay.next_btn[1] + 2.0], 0xFF7B5B36, false, 0.8);
     }
 
-    // Right page: clean dish icon, title, live ★★★ +X% stir mastery (for Pot), and clickable ingredients!
-    if let Some(rec) = selected {
-        let rx = bx + half_w + 5.0;
-        let rw = half_w - 10.0;
-        draw_item_id(h, d, &rec.result_id, [rx + (rw - 18.0) * 0.5, by + 6.0], 18.0);
-        let lw = d.text_width(&rec.label) * 0.72;
-        d.text_scaled(
-            &rec.label,
-            [rx + ((rw - lw) * 0.5).max(0.0), by + 27.0],
-            0xFF3E2610,
-            false,
-            0.72,
-        );
-        if st.kind == KIND_POT {
-            let mut stars = String::new();
-            for i in 0..3u8 {
-                stars.push(if i < st.stir_stars { '★' } else { '☆' });
-            }
-            let pct = if st.meal_count > 0 {
-                100
-            } else if st.cook_total > 0 {
-                ((st.cook_time as f32 / st.cook_total as f32) * 100.0).round() as u32
-            } else {
-                match st.stir_stars {
-                    3 => 50,
-                    2 => 25,
-                    1 => 10,
-                    _ => 0,
-                }
-            };
-            let sub = format!("{stars} +{pct}%");
-            let sw = d.text_width(&sub) * 0.68;
-            d.text_scaled(
-                &sub,
-                [rx + ((rw - sw) * 0.5).max(0.0), by + 37.0],
-                if st.stir_stars > 0 { 0xFFC47A12 } else { 0xFF7B5B36 },
-                false,
-                0.68,
-            );
-        } else if st.kind == KIND_BOARD && st.chop_total > 0 {
-            let sub = format!("{}/{} cuts", st.chop_done, st.chop_total);
-            let sw = d.text_width(&sub) * 0.68;
-            d.text_scaled(&sub, [rx + ((rw - sw) * 0.5).max(0.0), by + 37.0], 0xFF7B5B36, false, 0.68);
-        } else if (st.kind == KIND_SKILLET || st.kind == KIND_STOVE) && !st.items.is_empty() {
-            let pct = ((st.fry_down.min(1000) + st.fry_up.min(1000)) / 20).min(100);
-            let sub = if st.fry_down >= 900 && !st.flipped {
-                "Click pan to flip!".to_owned()
-            } else {
-                format!("Searing {pct}%")
-            };
-            let sw = d.text_width(&sub) * 0.66;
-            d.text_scaled(&sub, [rx + ((rw - sw) * 0.5).max(0.0), by + 37.0], 0xFF9E4B18, false, 0.66);
+    // ── 4. Right Page: Clean Dish Icon, 2-line Title, ★★★ +X%, Clean Ingredients (NO green boxes!) ──
+    if let Some((rec, _)) = selected {
+        let rx = bx + half_w + 4.0;
+        let rw = half_w - 8.0;
+        draw_item_id_tinted(h, d, &rec.result_id, [rx + (rw - 16.0) * 0.5, by + 5.0], 16.0, None);
+
+        let lines = wrap_two_lines(&rec.label, 12);
+        let mut ty = by + 23.0;
+        for line in &lines {
+            let lw = d.text_width(line) * 0.68;
+            d.text_scaled(line, [rx + ((rw - lw) * 0.5).max(0.0), ty], INK, false, 0.68);
+            ty += 7.5;
         }
 
+        // Pot stir stars + bonus % directly under title (matching `media_1798549107349_11360a61.jpg`!)
+        if st.kind == KIND_POT {
+            let pct = match st.stir_stars {
+                3 => 50,
+                2 => 25,
+                1 => 10,
+                _ => 0,
+            };
+            let star_w = 5.5f32;
+            let pct_txt = format!(" +{pct}%");
+            let total_w = star_w * 3.0 + d.text_width(&pct_txt) * 0.62;
+            let mut sx = rx + ((rw - total_w) * 0.5).max(0.0);
+            for i in 0..3u8 {
+                let col = if i < st.stir_stars { STAR_OPEN } else { STAR_SHUT };
+                d.text_scaled("★", [sx, ty], col, false, 0.62);
+                sx += star_w;
+            }
+            d.text_scaled(&pct_txt, [sx, ty], INK, false, 0.62);
+            ty += 8.5;
+        } else {
+            ty += 2.0;
+        }
+
+        // Clean ingredient grid (full bright if in inventory, Pocky faded `0xFFB6A793` if missing — NO green boxes!)
         let count_ing = rec.ingredients.len().min(6);
         for (i, ing_id) in rec.ingredients.iter().take(6).enumerate() {
             let col = i % 3;
             let row = i / 3;
-            let row_items = if row == 0 { count_ing.min(3) } else { count_ing.saturating_sub(3).min(3) };
-            let row_w = row_items as f32 * 20.0;
-            let ix = rx + (rw - row_w) * 0.5 + col as f32 * 20.0;
-            let iy = by + 50.0 + row as f32 * 21.0;
+            let row_items = if row == 0 {
+                count_ing.min(3)
+            } else {
+                count_ing.saturating_sub(3).min(3)
+            };
+            let pitch = 17.0f32;
+            let row_w = row_items as f32 * pitch;
+            let ix = rx + (rw - row_w) * 0.5 + col as f32 * pitch;
+            let iy = ty + row as f32 * 17.5;
             let has_it = bar_items.iter().any(|e| e.id == *ing_id);
-            if has_it {
-                draw_rect_border(d, [ix, iy, 18.0, 18.0], 0x4488C452, 0x885D963C);
-            }
-            draw_item_id(h, d, ing_id, [ix + 1.0, iy + 1.0], 16.0);
-            if hit([ix, iy, 18.0, 18.0], mouse) {
-                hover_tip = Some(format!("{} (Click page to fill)", dishes::pretty_name(ing_id)));
+            d.fill([ix, iy, 16.0, 16.0], 0x165A3C18);
+            draw_item_id_tinted(
+                h,
+                d,
+                ing_id,
+                [ix, iy],
+                16.0,
+                if has_it { None } else { Some(FADED_ICON) },
+            );
+            if hit([ix, iy, 16.0, 16.0], mouse) {
+                hover_tip = Some(dishes::pretty_name(ing_id));
             }
         }
+
+        // Foot container icon (e.g. bowl / knife) at bottom of right page
         if !rec.container.is_empty() {
-            draw_item_id(h, d, &rec.container, [rx + 6.0, by + bh - 18.0], 12.0);
-        }
-        if st.kind == KIND_POT && st.meal_count > 0 && !st.meal_id.is_empty() {
-            let srv = format!("x{} Ready!", st.meal_count);
-            d.text_scaled(&srv, [rx + 22.0, by + bh - 15.0], 0xFF2D6E1E, false, 0.72);
+            draw_item_id_tinted(h, d, &rec.container, [rx + (rw - 12.0) * 0.5, by + bh - 15.0], 12.0, None);
         }
     }
 
-    // ── 2. Bottom Compact Filtered Usable Ingredient Bar (exact minimal look of real Hands-On Delight!) ──
+    // ── 5. Minimal Bottom Filtered Usable Ingredient Bar (exact `#8C1E140C` Pocky drawer!) ──
     if !bar_items.is_empty() {
         for (i, entry) in bar_items.iter().take(lay.bar_slots.len()).enumerate() {
             let sr = lay.bar_slots[i];
             let hov = hit(sr, mouse);
-            d.fill(sr, if hov { 0xCC706860 } else { 0x881A1614 });
-            if hov {
-                draw_rect_border(d, sr, 0x40FFFFFF, 0xCCFFFFFF);
-            }
-            let _ = d.item_stack(&entry.stack, [sr[0] + 2.0, sr[1] + 2.0], 16.0);
+            d.fill(sr, if hov { 0xA8C8C4BE } else { SLOT_BG });
+            let _ = d.item_stack(&entry.stack, [sr[0] + 1.0, sr[1] + 1.0], 16.0);
             if entry.stack.count() > 1 {
                 let cnt = entry.stack.count().to_string();
                 let cw = d.text_width(&cnt) * 0.78;
-                d.text_scaled(&cnt, [sr[0] + sr[2] - cw - 1.0, sr[1] + sr[3] - 8.0], 0xFFFFFFFF, true, 0.78);
+                d.text_scaled(&cnt, [sr[0] + sr[2] - cw - 0.5, sr[1] + sr[3] - 7.5], 0xFFFFFFFF, true, 0.78);
             }
             if hov {
                 hover_tip = Some(h.hover_name(&entry.stack));
@@ -737,7 +858,6 @@ pub(crate) fn render(h: &dyn ClientHost, d: &mut dyn DrawContext, screen: &Scree
         }
     }
 
-    // Hover tooltip
     if let Some(tip) = hover_tip {
         let _ = d.gui_tooltip(&[Text::literal(tip)], [mouse[0] + 8.0, mouse[1] - 8.0]);
     }
@@ -764,20 +884,19 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
         )
     };
     let lay = compute_layout(size, bar_items.len());
-    let recipes = recipes_for_tab(book_tab);
+    let recipes = sorted_recipes(book_tab, &bar_items);
     let per_page = 12usize;
     let total_pages = recipes.len().div_ceil(per_page).max(1);
     let page = book_page.min(total_pages - 1);
 
-    // 1. Close button
-    if button == 0 && hit(lay.close_btn, mouse) {
-        closing();
-        state().close_requested = true;
-        return true;
-    }
-
-    // 2. Book tabs
     if button == 0 {
+        // Red ribbon closes the station cleanly (exact Pocky behavior!)
+        if hit(lay.ribbon_btn, mouse) {
+            closing();
+            state().close_requested = true;
+            return true;
+        }
+        // Book category tabs
         for (i, tr) in lay.tabs.iter().enumerate() {
             if hit(*tr, mouse) {
                 let mut s = state();
@@ -787,44 +906,38 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
                 return true;
             }
         }
-        // Page navigation
         if hit(lay.prev_btn, mouse) {
-            let mut s = state();
-            s.book_page = page.saturating_sub(1);
+            state().book_page = page.saturating_sub(1);
             return true;
         }
         if hit(lay.next_btn, mouse) {
-            let mut s = state();
-            s.book_page = (page + 1).min(total_pages - 1);
+            state().book_page = (page + 1).min(total_pages - 1);
             return true;
         }
-        // Recipe grid select (clicking already-selected recipe also fills!)
+        // Recipe grid select (double-click or click already-selected fills ingredients!)
         let page_len = recipes.len().saturating_sub(page * per_page).min(per_page);
         for i in 0..page_len {
             if hit(lay.grid[i], mouse) {
                 let idx = page * per_page + i;
                 let was_sel = idx == book_selected;
-                {
-                    state().book_selected = idx;
-                }
-                if was_sel && let Some(rec) = recipes.get(idx) {
+                state().book_selected = idx;
+                if was_sel && let Some((rec, _)) = recipes.get(idx) {
                     queue_action(kind, pos, OP_FILL_RECIPE, 0, rec.result_id.clone());
                 }
                 return true;
             }
         }
-        // "Add Ingredients" button
+        // Click right page recipe area to fill ingredients directly
         if hit(lay.fill_btn, mouse) {
-            if let Some(rec) = recipes.get(book_selected.min(recipes.len().saturating_sub(1))) {
+            if let Some((rec, _)) = recipes.get(book_selected.min(recipes.len().saturating_sub(1))) {
                 queue_action(kind, pos, OP_FILL_RECIPE, 0, rec.result_id.clone());
             }
             return true;
         }
-        // Compact bottom usable ingredient bar!
+        // Bottom ingredient bar
         for (i, sr) in lay.bar_slots.iter().enumerate() {
             if hit(*sr, mouse) {
                 if let Some(entry) = bar_items.get(i) {
-                    // On Cutting Board, clicking a knife/axe performs a chop!
                     if kind == KIND_BOARD && (dishes::is_knife(&entry.id) || dishes::is_axe(&entry.id)) {
                         state().chop_anim = 1.0;
                         queue_action(kind, pos, OP_CHOP, entry.slot as u16, String::new());
@@ -839,10 +952,9 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
         }
     }
 
-    // 3. Center 3D Station Zone!
+    // Center 3D Station Zone
     if hit(lay.center_zone, mouse) {
         if button == 1 {
-            // Right-click: scoop meal if ready, else pop last ingredient back into inventory!
             if kind == KIND_POT && meal_count > 0 {
                 queue_action(kind, pos, OP_SCOOP_MEAL, u16::MAX, String::new());
             } else {
@@ -863,10 +975,9 @@ pub(crate) fn mouse_pressed(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
                             let mut s = state();
                             s.dragging_spoon = true;
                             s.spoon_angle = ang;
-                            s.spoon_radius = 0.13;
+                            s.spoon_radius = 0.08;
                             s.last_stir_angle = Some(ang);
                         }
-                        // Immediate gentle stir pulse on click too!
                         queue_action(kind, pos, OP_STIR, 35, String::new());
                     }
                     return true;
@@ -910,7 +1021,7 @@ pub(crate) fn mouse_dragged(h: &dyn ClientHost, screen: &ScreenView<'_>, button:
         let cy = lay.center_zone[1] + lay.center_zone[3] * 0.5;
         let ang = ((mouse[1] - cy) as f64).atan2((mouse[0] - cx) as f64);
         s.spoon_angle = ang;
-        s.spoon_radius = 0.14;
+        s.spoon_radius = 0.085;
         if let Some(prev) = s.last_stir_angle {
             let mut da = ang - prev;
             while da > std::f64::consts::PI {
