@@ -6,9 +6,10 @@ mod dishes;
 
 use dishes::{MatchResult, match_board};
 use mod_api::{
-    BlockClick, BlockEntityRef, Compound, Flow, Hooks, Host, HostSide, HostTransaction, Identifier,
-    InteractionResult, ItemStack, LevelRef, LivingRef, ParticleKey, ParticleOptions, PlayerRef,
-    Registrar, RegistrationContext, RightClickBlockEvent, ServerHost, SoundSource, Tag, Text,
+    BlockClick, BlockEntityRef, Compound, Flow, Hand, Hooks, Host, HostSide, HostTransaction,
+    Identifier, InteractionResult, ItemStack, LevelRef, LivingRef, ParticleKey, ParticleOptions,
+    PlayerRef, Registrar, RegistrationContext, RightClickBlockEvent, ServerHost, SoundSource, Tag,
+    Text,
 };
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,8 +61,18 @@ fn stack_from_id(host: &dyn Host, id: &str, count: u32) -> Option<ItemStack> {
     ItemStack::new(key, count)
 }
 
-fn give_or_drop(host: &mut dyn ServerHost, level: LevelRef, _player: PlayerRef, pos: [i32; 3], stack: ItemStack) {
-    let _ = level.pop_resource(host, [pos[0], pos[1] + 1, pos[2]], stack);
+fn give_or_drop(host: &mut dyn ServerHost, level: LevelRef, player: PlayerRef, pos: [i32; 3], stack: ItemStack) {
+    if player.give_stack(host, stack.clone()).is_err() {
+        let _ = level.pop_resource(host, [pos[0], pos[1] + 1, pos[2]], stack);
+    }
+}
+
+fn ensure_slots(host: &mut dyn ServerHost, be: BlockEntityRef, count: u32) {
+    for i in 0..count {
+        if be.item_slot(&*host, i).is_err() {
+            set_slot(host, be, i, None);
+        }
+    }
 }
 
 fn consume_one(host: &mut dyn ServerHost, player: PlayerRef, click: &BlockClick<'_>, held: &ItemStack) {
@@ -113,7 +124,8 @@ fn handle_pot(
     click: &BlockClick<'_>,
     be: BlockEntityRef,
 ) -> Option<InteractionResult> {
-    let data = be.data(&*host)?;
+    ensure_slots(host, be, 8);
+    let data = be.data(&*host).unwrap_or_default();
     let at = [click.pos[0] as f64 + 0.5, click.pos[1] as f64 + 0.7, click.pos[2] as f64 + 0.5];
     let held = click.stack.filter(|s| s.count() > 0).cloned();
 
@@ -181,18 +193,24 @@ fn handle_pot(
         }
 
         let held_id = stack.item().id(&*host).to_string();
+        // Prefer the FIRST EMPTY slot so multi-slot recipes like [apple, apple, sugar] match!
+        // Only stack onto an existing matching slot if all 6 input slots are already occupied.
         let mut target_slot = None;
+        let mut fallback_stack = None;
+        let mut filled_before = 0u32;
         for slot in 0u32..6 {
             if let Some(existing) = get_slot(&*host, be, slot) {
-                if existing.item().id(&*host) == held_id && existing.count() < 64 {
-                    target_slot = Some((slot, Some(existing)));
-                    break;
+                filled_before += 1;
+                if fallback_stack.is_none() && existing.item().id(&*host) == held_id && existing.count() < 64 {
+                    fallback_stack = Some((slot, Some(existing)));
                 }
             } else if target_slot.is_none() {
                 target_slot = Some((slot, None));
             }
         }
-        if let Some((slot, existing)) = target_slot {
+        let chosen = target_slot.or(fallback_stack);
+        if let Some((slot, existing)) = chosen {
+            let added_new_slot = existing.is_none();
             let new_stack = match existing {
                 Some(mut ex) => {
                     let _ = ex.set_count(ex.count() + 1);
@@ -201,12 +219,15 @@ fn handle_pot(
                 None => ItemStack::new(stack.item(), 1)?,
             };
             if set_slot(host, be, slot, Some(new_stack)) {
+                let name = host.hover_name(&stack);
                 consume_one(host, player, click, &stack);
                 host.block_entity_sync(click.pos);
                 play_sound(host, level, "minecraft:entity.generic.splash", at, SoundSource::Blocks, 0.4, 1.3);
                 if let Some(p) = PARTICLES.get() {
                     spawn_particles(host, level, click.pos, p.bubble, 6);
                 }
+                let filled_now = filled_before + u32::from(added_new_slot);
+                let _ = player.action_bar(host, Text::literal(format!("Added {name} to pot ({filled_now}/6)")));
                 return Some(InteractionResult::Success);
             }
         }
@@ -235,11 +256,13 @@ fn handle_pot(
     for slot in (0u32..6).rev() {
         if let Some(item) = get_slot(&*host, be, slot) {
             let popped = ItemStack::new(item.item(), 1)?;
+            let name = host.hover_name(&popped);
             let left = item.shrink(1);
             if set_slot(host, be, slot, left) {
                 give_or_drop(host, level, player, click.pos, popped);
                 host.block_entity_sync(click.pos);
                 play_sound(host, level, "minecraft:entity.item.pickup", at, SoundSource::Blocks, 0.5, 0.9);
+                let _ = player.action_bar(host, Text::literal(format!("Took {name} from pot")));
                 return Some(InteractionResult::Success);
             }
         }
@@ -257,7 +280,8 @@ fn handle_board(
     click: &BlockClick<'_>,
     be: BlockEntityRef,
 ) -> Option<InteractionResult> {
-    let data = be.data(&*host)?;
+    ensure_slots(host, be, 1);
+    let data = be.data(&*host).unwrap_or_default();
     let at = [click.pos[0] as f64 + 0.5, click.pos[1] as f64 + 0.25, click.pos[2] as f64 + 0.5];
     let held = click.stack.filter(|s| s.count() > 0).cloned();
 
@@ -448,12 +472,13 @@ impl Hooks for HandsOnDelight {
             return Flow::Continue;
         };
         let click = *event.click;
+        // Only handle MainHand so OffHand never double-triggers!
+        if click.hand != Hand::Main {
+            return Flow::Continue;
+        }
         let Some(player) = host.player(click.player) else {
             return Flow::Continue;
         };
-        if player.entity().is_shift_key_down(&*host) == Some(true) {
-            return Flow::Continue;
-        }
         let Some(level) = player.entity().level(&*host) else {
             return Flow::Continue;
         };
@@ -467,6 +492,16 @@ impl Hooks for HandsOnDelight {
         let Some(be) = host.block_entity(level, click.pos) else {
             return Flow::Continue;
         };
+        if player.entity().is_shift_key_down(&*host) == Some(true) {
+            // Sneak + right-click on Cooking Pot opens its classic menu cleanly!
+            if id == POT_ID {
+                ensure_slots(host, be, 8);
+                let _ = player.open_menu(host, be);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            return Flow::Continue;
+        }
         let handled = match id {
             POT_ID => handle_pot(host, level, player, &click, be),
             BOARD_ID => handle_board(host, level, player, &click, be),
