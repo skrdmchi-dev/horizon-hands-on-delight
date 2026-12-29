@@ -219,7 +219,7 @@ fn handle_pot(
                 None => ItemStack::new(stack.item(), 1)?,
             };
             if set_slot(host, be, slot, Some(new_stack)) {
-                let name = host.hover_name(&stack);
+                let name = held_id.rsplit(':').next().unwrap_or(&held_id).replace('_', " ");
                 consume_one(host, player, click, &stack);
                 host.block_entity_sync(click.pos);
                 play_sound(host, level, "minecraft:entity.generic.splash", at, SoundSource::Blocks, 0.4, 1.3);
@@ -256,7 +256,8 @@ fn handle_pot(
     for slot in (0u32..6).rev() {
         if let Some(item) = get_slot(&*host, be, slot) {
             let popped = ItemStack::new(item.item(), 1)?;
-            let name = host.hover_name(&popped);
+            let pop_id = popped.item().id(&*host).to_string();
+            let name = pop_id.rsplit(':').next().unwrap_or(&pop_id).replace('_', " ");
             let left = item.shrink(1);
             if set_slot(host, be, slot, left) {
                 give_or_drop(host, level, player, click.pos, popped);
