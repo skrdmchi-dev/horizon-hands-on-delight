@@ -1,6 +1,6 @@
 id = "handson_delight"
 name = "Hands-On Delight"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hands-on in-world cooking stations for Farmer's Delight on Horizon (MIT)"
 authors = ["Pocky", "Create Rustified"]
 license = "MIT"
